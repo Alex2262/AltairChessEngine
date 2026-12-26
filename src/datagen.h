@@ -7,6 +7,7 @@
 #include "search.h"
 
 inline constexpr int MAX_DG_GAME_LENGTH = 600;
+static_assert(MAX_DG_GAME_LENGTH <= MAX_GAME_LENGTH);
 
 struct EvalFenStruct {
     std::string fen;
@@ -15,7 +16,6 @@ struct EvalFenStruct {
 
 struct Datagen_Thread {
     int thread_id   = 0;
-    int game_length = 0;
     uint64_t total_fens  = 0;
     uint64_t total_games = 0;
 
@@ -28,6 +28,10 @@ struct Datagen_Thread {
 
     FixedVector<ScoredMove, MAX_MOVES> scored_moves;
     std::unique_ptr<Engine> engine = std::make_unique<Engine>();
+
+    void initialize_engine();
+    void begin_game(int dfrc_index = -1);
+    void play_move(Move move);
 
     inline Datagen_Thread() {
         thread_id = 0;

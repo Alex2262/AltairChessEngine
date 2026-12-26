@@ -136,6 +136,7 @@ public:
     uint32_t get_non_pawn_material_count() const;
 
     void compute_hash_key();
+    Hash repetition_key();
     void compute_threats();
     FenInfo set_fen(const std::string& fen);
     std::string get_fen(Ply fifty_move) const;

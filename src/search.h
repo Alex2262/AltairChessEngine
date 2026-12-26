@@ -93,7 +93,8 @@ public:
 
     InformativeMove killer_moves[2][MAX_AB_DEPTH]{};  // killer moves (2) | max_depth (64)
     Score history_moves[12][64][2][2]{}; // piece | target_square | origin_threat | target_threat
-    Score capture_history[2][12][12][64]{};
+    // En passant and non-capturing promotions have an EMPTY target.
+    Score capture_history[2][12][N_PIECES][64]{};
     Score continuation_history[12][64][12][64]{};
     Score correction_history[2][correction_history_size]{};
     Score correction_history_np[2][correction_history_size]{};
@@ -109,7 +110,7 @@ public:
     std::vector<FixedVector<ScoredMove, MAX_NOISY>> searched_noisy;
 
     inline Ply get_full_game_ply() const { return base_full_moves * 2 + game_ply + position.side; }
-    bool detect_repetition();
+    bool detect_repetition(int occurrences = 2) const;
 
     Score& get_continuation_history_entry(InformativeMove last_move, InformativeMove informative_move);
 

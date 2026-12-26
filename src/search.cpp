@@ -17,8 +17,9 @@
 
 // Initialize a table for Late Move Reductions, and the base reductions to be applied
 void Engine::initialize_lmr_reductions() {
-    for (Ply depth = 0; depth < MAX_AB_DEPTH; depth++) {
-        for (int moves = 0; moves < 64; moves++) {
+    // The zero row and column stay zero. log(0) is undefined for this table.
+    for (Ply depth = 1; depth < MAX_AB_DEPTH; depth++) {
+        for (int moves = 1; moves < 64; moves++) {
             LMR_REDUCTIONS_QUIET[depth][moves] =
                     static_cast<int>(std::max(0.0,
                                      std::log(depth) * std::log(moves) / double(search_params.LMR_divisor_quiet.v / 100.0)
@@ -108,13 +109,13 @@ void Engine::new_game() {
 }
 
 
-// Detects a repetition (Checks for only 2 repetitions)
-bool Thread_State::detect_repetition() {
-
-    for (Ply i = game_ply - 2; i >= std::max<Ply>(game_ply - fifty_move, 0); i--) {
-        if (repetition_table[i] == repetition_table[game_ply]) {
+// Search can cut a cycle on its second occurrence. A played game needs three.
+bool Thread_State::detect_repetition(int occurrences) const {
+    int count = 1;
+    const int first = std::max(0, game_ply - fifty_move);
+    for (int i = game_ply - 2; i >= first; i -= 2) {
+        if (repetition_table[i] == repetition_table[game_ply] && ++count >= occurrences)
             return true;
-        }
     }
 
     return false;
@@ -130,13 +131,13 @@ Score& Thread_State::get_continuation_history_entry(InformativeMove last_move, I
 
 
 void Thread_State::update_correction_history_entry(Score& c_hist_entry, Ply depth, Score diff) {
-    const int scaled_diff = diff * correction_history_grain;
+    // A mate-sized residual can overflow int32 when weighted, before clamping.
+    const int64_t scaled_diff = int64_t(diff) * correction_history_grain;
     const int new_weight = std::min((1 + depth) * (1 + depth), 144);
-
-    c_hist_entry = (c_hist_entry * (correction_history_weight_scale - new_weight) + scaled_diff * new_weight) /
-                   correction_history_weight_scale;
-
-    c_hist_entry = std::clamp(c_hist_entry, -correction_history_max, correction_history_max);
+    const int64_t weighted = int64_t(c_hist_entry) * (correction_history_weight_scale - new_weight)
+                             + scaled_diff * new_weight;
+    c_hist_entry = static_cast<Score>(std::clamp<int64_t>(weighted / correction_history_weight_scale,
+                                                          -correction_history_max, correction_history_max));
 }
 
 
@@ -626,6 +627,10 @@ Score negamax(Engine& engine, Score alpha, Score beta, Ply depth, bool do_null, 
     // Set values for State
     position.set_state(position.state_stack[thread_state.search_ply], thread_state.fifty_move);
 
+    // This count belongs to the path into this node. A reused stack slot can
+    // otherwise contain a previous sibling's (or a previous search's) count.
+    const int double_extensions = root ? 0 : position.state_stack[thread_state.search_ply].double_extensions;
+
     // TT probing
     TT_Entry       tt_entry{};
     short          tt_hash_flag   = HASH_FLAG_UPPER;
@@ -728,6 +733,7 @@ Score negamax(Engine& engine, Score alpha, Score beta, Ply depth, bool do_null, 
 
             thread_state.search_ply++;
             thread_state.game_ply++;
+            position.state_stack[thread_state.search_ply].double_extensions = double_extensions;
 
             // zero window search with reduced depth
             Score return_eval = -negamax(engine, -beta, -beta + 1, depth - reduction, false, !cutnode, thread_id);
@@ -910,8 +916,6 @@ Score negamax(Engine& engine, Score alpha, Score beta, Ply depth, bool do_null, 
         const bool queen_promotion = move.type() == MOVE_TYPE_PROMOTION
                                      && static_cast<PieceType>(move.promotion_type() + 1) == QUEEN;
 
-        const Ply double_extensions = root ? 0 : position.state_stack[thread_state.search_ply].double_extensions;
-
         // Checking for singularity
         if (   !root
             && depth >= search_params.SE_base_depth.v
@@ -928,6 +932,7 @@ Score negamax(Engine& engine, Score alpha, Score beta, Ply depth, bool do_null, 
             thread_state.search_ply++;
 
             position.state_stack[thread_state.search_ply].excluded_move = move;
+            position.state_stack[thread_state.search_ply].double_extensions = double_extensions;
             const Score return_eval = negamax(engine, singular_beta - 1, singular_beta, (depth - 1) / 2,
                                               false, cutnode, thread_id);
             position.state_stack[thread_state.search_ply].excluded_move = NO_MOVE;
@@ -963,8 +968,7 @@ Score negamax(Engine& engine, Score alpha, Score beta, Ply depth, bool do_null, 
 
         extension = std::min<Ply>(extension, std::min<Ply>(2, MAX_AB_DEPTH - 1 - depth));
 
-        position.state_stack[thread_state.search_ply].double_extensions = root ? 0 :
-                position.state_stack[thread_state.search_ply - 1].double_extensions + (extension == 2);
+        position.state_stack[thread_state.search_ply + 1].double_extensions = double_extensions + (extension == 2);
 
         Ply new_depth = depth + extension - 1;
 

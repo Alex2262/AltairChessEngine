@@ -1,4 +1,5 @@
 
+#include <algorithm>
 #include <stdexcept>
 #include <iostream>
 #include <bitset>
@@ -43,6 +44,7 @@ std::ostream& operator << (std::ostream& os, const Position& position) {
 void Position::clear_state_stack() {
     for (auto& state : state_stack) {
         state.in_check = -1;
+        state.double_extensions = 0;
 
         state.current_hash_key = 0ULL;
         state.current_pawn_hash_key = 0ULL;
@@ -124,6 +126,30 @@ void Position::compute_hash_key() {
     }
 }
 
+
+// Repetition depends on legal moves. A double push only distinguishes the
+// position if at least one en passant capture is legal, even with a pinned pawn.
+// Leave the transposition key and the caller's search stack untouched.
+Hash Position::repetition_key() {
+    if (ep_square == NO_SQUARE) return hash_key;
+
+    const auto without_ep = hash_key ^ ZobristHashKeys.ep_hash_keys[ep_square];
+    if (rank_of(ep_square) != (side == WHITE ? RANK_6 : RANK_3) || board[ep_square] != EMPTY ||
+        board[ep_square + (side == WHITE ? SOUTH : NORTH)] != get_piece(PAWN, ~side))
+        return without_ep;
+
+    Bitboard candidates = get_pieces(PAWN, side) & get_pawn_attacks(ep_square, ~side);
+    while (candidates) {
+        const Move ep(poplsb(candidates), ep_square, MOVE_TYPE_EP);
+        State saved{};
+        Ply clock = 0;
+        set_state(saved, clock);
+        const bool legal = make_move(ep, saved, clock);
+        undo_move(ep, saved, clock);
+        if (legal) return hash_key;
+    }
+    return without_ep;
+}
 
 void Position::compute_threats() {
     threats = 0;
@@ -212,6 +238,7 @@ FenInfo Position::set_fen(const std::string& fen_string) {
     starting_rook_pos[BLACK][1] = a8;
 
     for (char c : castling) {
+        if (c == '-') continue;
         if (fischer_random_chess) {
 
             const Color castle_flag_color = isupper(c) ? WHITE : BLACK;
@@ -320,9 +347,7 @@ void Position::set_frc_side(Color color, int index) {
     // Based on the Scharnagl Numbering Scheme:
     // https://en.wikipedia.org/wiki/Fischer_random_chess_numbering_scheme
 
-    std::vector<int> empty_back_rank;
-
-    for (int i = 0; i < 8; i++) empty_back_rank.push_back(i ^ 56 * color);
+    if (index < 0 || index >= 960) throw std::out_of_range("Invalid FRC index");
 
     // Bishops
     const Square bishop_1 = static_cast<Square>(bishop_ordering_1[color][index % 4]);
@@ -334,51 +359,60 @@ void Position::set_frc_side(Color color, int index) {
     place_piece(get_piece(BISHOP, color), bishop_1);
     place_piece(get_piece(BISHOP, color), bishop_2);
 
-    empty_back_rank.erase(std::remove(empty_back_rank.begin(), empty_back_rank.end(), bishop_1));
-    empty_back_rank.erase(std::remove(empty_back_rank.begin(), empty_back_rank.end(), bishop_2));
+    std::vector<Square> empty_back_rank;
+    empty_back_rank.reserve(6);
+    for (int file = 0; file < 8; ++file) {
+        const auto square = static_cast<Square>(56 * color + file);
+        if (square != bishop_1 && square != bishop_2) empty_back_rank.push_back(square);
+    }
 
     // Queen
-    place_piece(get_piece(QUEEN, color), static_cast<Square>(empty_back_rank[index % 6]));
+    place_piece(get_piece(QUEEN, color), empty_back_rank[index % 6]);
     empty_back_rank.erase(empty_back_rank.begin() + (index % 6));
 
     index /= 6;
 
-    // Knights
-    for (int i = 4; i >= 1; i--) {
-        if (index < i) {
-            place_piece(get_piece(KNIGHT, color), static_cast<Square>(empty_back_rank[4 - i]));
-            empty_back_rank.erase(empty_back_rank.begin() + (4 - i));
-
-            place_piece(get_piece(KNIGHT, color), static_cast<Square>(empty_back_rank[index]));
-            empty_back_rank.erase(empty_back_rank.begin() + (index));
-
-            break;
-        }
-        index -= i;
+    // Scharnagl enumerates the ten unordered knight pairs in the five open files.
+    // Remove the higher index first so both indices refer to the same list.
+    static constexpr int knight_pairs[10][2] = {
+        {0, 1}, {0, 2}, {0, 3}, {0, 4}, {1, 2},
+        {1, 3}, {1, 4}, {2, 3}, {2, 4}, {3, 4}
+    };
+    for (int slot : {knight_pairs[index][1], knight_pairs[index][0]}) {
+        place_piece(get_piece(KNIGHT, color), empty_back_rank[slot]);
+        empty_back_rank.erase(empty_back_rank.begin() + slot);
     }
 
-    place_piece(get_piece(ROOK, color), static_cast<Square>(empty_back_rank[0]));
-    place_piece(get_piece(KING, color), static_cast<Square>(empty_back_rank[1]));
-    place_piece(get_piece(ROOK, color), static_cast<Square>(empty_back_rank[2]));
-
+    place_piece(get_piece(ROOK, color), empty_back_rank[0]);
+    place_piece(get_piece(KING, color), empty_back_rank[1]);
+    place_piece(get_piece(ROOK, color), empty_back_rank[2]);
+    starting_rook_pos[color][0] = empty_back_rank[2];
+    starting_rook_pos[color][1] = empty_back_rank[0];
 }
 
 void Position::set_dfrc(int index) {
+    if (index < 0 || index >= 960 * 960) throw std::out_of_range("Invalid DFRC index");
 
-    for (int piece = WHITE_PAWN; piece < static_cast<int>(EMPTY); piece++) {
-        if (piece == WHITE_PAWN || piece == BLACK_PAWN) continue;
-        pieces[piece] = 0ULL;
-    }
-
-    for (auto& square : board) {
-        if (square == WHITE_PAWN || square == BLACK_PAWN) continue;
-        square = EMPTY;
+    fischer_random_chess = true;
+    side = WHITE;
+    castle_ability_bits = 0xf;
+    ep_square = NO_SQUARE;
+    std::fill(std::begin(pieces), std::end(pieces), 0ULL);
+    std::fill(std::begin(board), std::end(board), EMPTY);
+    for (int file = 0; file < 8; ++file) {
+        place_piece(WHITE_PAWN, static_cast<Square>(a2 + file));
+        place_piece(BLACK_PAWN, static_cast<Square>(a7 + file));
     }
 
     set_frc_side(WHITE, index % 960);
     set_frc_side(BLACK, index / 960);
 
+    our_pieces = get_our_pieces();
+    opp_pieces = get_opp_pieces();
+    all_pieces = get_all_pieces();
+    empty_squares = get_empty_squares();
     compute_hash_key();
+    compute_threats();
     nnue_state.reset_nnue(*this);
 }
 
@@ -570,10 +604,10 @@ bool Position::make_move(Move move, State& state, Ply& fifty_move) {
 
     const Hash selected_origin_hash = ZobristHashKeys.piece_hash_keys[selected][origin_square];
     const Hash selected_target_hash = ZobristHashKeys.piece_hash_keys[selected][target_square];
-    const Hash occupied_target_hash = ZobristHashKeys.piece_hash_keys[occupied][target_square];
 
     // Handle captures
     if (move.is_capture(*this)) {
+        const Hash occupied_target_hash = ZobristHashKeys.piece_hash_keys[occupied][target_square];
         remove_piece(occupied, target_square);
         state.deactivations.push_back({occupied, target_square});
         hash_key ^= occupied_target_hash;

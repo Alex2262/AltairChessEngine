@@ -84,6 +84,15 @@ $(TEST_OUT):
 test: $(TEST_OUT)
 	./$(TEST_OUT)
 
+.PHONY: test-positions
+test-positions:
+	$(CXX) $(filter-out -flto -DNDEBUG,$(CXXFLAGS)) -Isrc tests/dfrc_test.cpp \
+		src/position.cpp src/move.cpp src/bitboard.cpp src/useful.cpp src/nnue.cpp -o $(EXE)-dfrc-test$(SUFFIX)
+	"$(abspath $(EXE)-dfrc-test$(SUFFIX))"
+	$(CXX) $(filter-out -flto -DNDEBUG,$(CXXFLAGS)) -Isrc tests/repetition_test.cpp \
+		$(ENGINE_LIB_SOURCES) -o $(EXE)-repetition-test$(SUFFIX)
+	"$(abspath $(EXE)-repetition-test$(SUFFIX))"
+
 clean:
 	rm -rf *.o
 

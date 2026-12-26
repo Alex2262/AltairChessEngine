@@ -5,6 +5,7 @@
 #include <chrono>
 #include <iostream>
 #include <fstream>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 #include <cmath>
@@ -160,26 +161,60 @@ std::string Datagen::write_fen(Datagen_Thread& datagen_thread, const EvalFenStru
     return resulting_fen;
 }
 
-bool Datagen::randomize_opening(Datagen_Thread& datagen_thread, FixedVector<Move, MAX_MOVES>& legal_moves) const {
-    datagen_thread.game_length = 0;
+void Datagen_Thread::initialize_engine() {
+    // TT probes mask by size - 1, so the allocation must be a power of two.
+    engine->resize_tt(DEFAULT_TT_SIZE);
+    engine->initialize_lmr_reductions();
+    engine->thread_states.emplace_back();
+    engine->print_thinking = false;
+}
 
-    Position& position = datagen_thread.engine->thread_states[0].position;
+void Datagen_Thread::begin_game(int dfrc_index) {
+    engine->new_game();
+    Thread_State& state = engine->thread_states[0];
+    Position& position = state.position;
+    if (dfrc_index >= 0) {
+        position.set_dfrc(dfrc_index);
+    } else {
+        position.fischer_random_chess = false;
+        position.set_fen(START_FEN.data());
+    }
+    state.repetition_table[0] = position.repetition_key();
+}
+
+// Play only committed moves here. Legality probes and search variations
+// must never advance the played game's history.
+void Datagen_Thread::play_move(Move move) {
+    Thread_State& state = engine->thread_states[0];
+    Position& position = state.position;
+    State& saved = position.state_stack[0];
+    position.set_state(saved, state.fifty_move);
+    if (!position.make_move(move, saved, state.fifty_move)) {
+        position.undo_move(move, saved, state.fifty_move);
+        throw std::logic_error("Cannot commit an illegal self-play move");
+    }
+    position.update_nnue(saved);
+    state.repetition_table[++state.game_ply] = position.repetition_key();
+}
+
+bool Datagen::randomize_opening(Datagen_Thread& datagen_thread, FixedVector<Move, MAX_MOVES>& legal_moves) const {
+    Thread_State& state = datagen_thread.engine->thread_states[0];
+    Position& position = state.position;
     const int num_random_moves = (position.fischer_random_chess ? initial_random_moves_dfrc : initial_random_moves_standard) +
                                  (datagen_thread.total_fens % 2);  // To balance even/odd number of starting moves
 
     for (int random_move_count = 0; random_move_count < num_random_moves; random_move_count++) {
 
-        position.set_state(position.state_stack[0], datagen_thread.engine->thread_states[0].fifty_move);
+        position.set_state(position.state_stack[0], state.fifty_move);
         position.get_pseudo_legal_moves<Movegen::All, true>(datagen_thread.scored_moves);
 
         legal_moves.clear();
 
         for (const ScoredMove& scored_move: datagen_thread.scored_moves) {
             const Move move = scored_move.move;
-            bool attempt = position.make_move(move, position.state_stack[0],
-                                                       datagen_thread.engine->thread_states[0].fifty_move);
+            bool attempt = position.make_move(move, position.state_stack[0], state.fifty_move);
 
-            position.undo_move(move, position.state_stack[0], datagen_thread.engine->thread_states[0].fifty_move);
+            position.undo_move(move, position.state_stack[0], state.fifty_move);
 
             if (attempt) legal_moves.push_back(move);
         }
@@ -188,20 +223,19 @@ bool Datagen::randomize_opening(Datagen_Thread& datagen_thread, FixedVector<Move
 
         const Move random_move = legal_moves[datagen_thread.prng.rand64() % legal_moves.size()];
 
-        position.make_move(random_move, position.state_stack[0], datagen_thread.engine->thread_states[0].fifty_move);
-        position.update_nnue(position.state_stack[0]);
-        datagen_thread.game_length++;
+        datagen_thread.play_move(random_move);
+        if (state.detect_repetition(3)) return false;
     }
 
     // Verify the position has moves
-    position.set_state(position.state_stack[0], datagen_thread.engine->thread_states[0].fifty_move);
+    position.set_state(position.state_stack[0], state.fifty_move);
     position.get_pseudo_legal_moves<Movegen::All, true>(datagen_thread.scored_moves);
 
     bool terminated = true;
 
     for (const ScoredMove& scored_move : datagen_thread.scored_moves) {
-        bool attempt = position.make_move(scored_move.move, position.state_stack[0], datagen_thread.engine->thread_states[0].fifty_move);
-        position.undo_move(scored_move.move, position.state_stack[0], datagen_thread.engine->thread_states[0].fifty_move);
+        bool attempt = position.make_move(scored_move.move, position.state_stack[0], state.fifty_move);
+        position.undo_move(scored_move.move, position.state_stack[0], state.fifty_move);
 
         if (attempt) {
             terminated = false;
@@ -228,20 +262,15 @@ void Datagen::datagen(Datagen_Thread& datagen_thread) {
 
     datagen_thread.current_stage = "start";
 
-    datagen_thread.engine->transposition_table.resize(DEFAULT_TT_SIZE * 1048576 / 24);
-    datagen_thread.engine->initialize_lmr_reductions();
-    datagen_thread.engine->thread_states.emplace_back();
-    datagen_thread.engine->print_thinking = false;
-    // datagen_thread.engine->datagen = true;
+    datagen_thread.initialize_engine();
 
-    Position& position = datagen_thread.engine->thread_states[0].position;
+    Thread_State& state = datagen_thread.engine->thread_states[0];
+    Position& position = state.position;
 
     const uint64_t thread_fens_max = ceil(max_fens / threads);
     datagen_thread.total_fens = 0;
 
     if (datagen_thread.thread_id == 0) std::cout << "Max fens per thread: " << thread_fens_max << std::endl;
-
-    position.set_fen(START_FEN.data());
 
     std::string file_name = "AltairData/data" + std::to_string(datagen_thread.thread_id) + ".txt";
 
@@ -271,16 +300,8 @@ void Datagen::datagen(Datagen_Thread& datagen_thread) {
 
         datagen_thread.current_stage = "new game";
 
-        datagen_thread.engine->new_game();
-        position.set_fen(START_FEN.data());
-
-        // DFRC
-        if (static_cast<int>(datagen_thread.prng.rand64() % 100) <= dfrc_chance) {
-            position.fischer_random_chess = true;
-            position.set_dfrc(datagen_thread.prng.rand64() % (960 * 960));
-        } else {
-            position.fischer_random_chess = false;
-        }
+        const bool dfrc = static_cast<int>(datagen_thread.prng.rand64() % 100) < dfrc_chance;
+        datagen_thread.begin_game(dfrc ? static_cast<int>(datagen_thread.prng.rand64() % (960 * 960)) : -1);
 
         // Randomize Opening
         if (!randomize_opening(datagen_thread, legal_moves)) continue;
@@ -298,15 +319,15 @@ void Datagen::datagen(Datagen_Thread& datagen_thread) {
             datagen_thread.engine->search_results.best_move = NO_MOVE;
 
             const bool in_check = position.is_attacked(position.get_king_pos(position.side), position.side);
-            const std::string current_fen = position.get_fen(datagen_thread.engine->thread_states[0].fifty_move);
+            const std::string current_fen = position.get_fen(state.fifty_move);
 
             // Termination Check
             bool terminated = true;
-            position.set_state(position.state_stack[0], datagen_thread.engine->thread_states[0].fifty_move);
+            position.set_state(position.state_stack[0], state.fifty_move);
             position.get_pseudo_legal_moves<Movegen::All, true>(datagen_thread.scored_moves);
             for (ScoredMove& scored_move : datagen_thread.scored_moves) {
-                bool attempt = position.make_move(scored_move.move, position.state_stack[0], datagen_thread.engine->thread_states[0].fifty_move);
-                position.undo_move(scored_move.move, position.state_stack[0], datagen_thread.engine->thread_states[0].fifty_move);
+                bool attempt = position.make_move(scored_move.move, position.state_stack[0], state.fifty_move);
+                position.undo_move(scored_move.move, position.state_stack[0], state.fifty_move);
                 if (attempt) {
                     terminated = false;
                     break;
@@ -330,8 +351,7 @@ void Datagen::datagen(Datagen_Thread& datagen_thread) {
             bool noisy = best_move.is_capture(position) || best_move.type() == MOVE_TYPE_EP ||
                          best_move.type() == MOVE_TYPE_PROMOTION;
 
-            position.make_move(best_move, position.state_stack[0], datagen_thread.engine->thread_states[0].fifty_move);
-            position.update_nnue(position.state_stack[0]);
+            datagen_thread.play_move(best_move);
 
             EvaluationInformation evaluation_information{};
             initialize_evaluation_information(position, evaluation_information);
@@ -343,10 +363,10 @@ void Datagen::datagen(Datagen_Thread& datagen_thread) {
             else if (abs(score) < win_adjudication_score) win_adjudication_count = 0;
 
             // Draw adjudications
-            if (datagen_thread.engine->thread_states[0].fifty_move >= 100
-                || datagen_thread.engine->thread_states[0].detect_repetition()
-                || datagen_thread.game_length >= MAX_DG_GAME_LENGTH
-                || (datagen_thread.engine->thread_states[0].fifty_move >= 20 &&
+            if (state.fifty_move >= 100
+                || state.detect_repetition(3)
+                || state.game_ply >= MAX_DG_GAME_LENGTH
+                || (state.fifty_move >= 20 &&
                     evaluate_drawishness(position, evaluation_information) == 0.0))
                 game_result = 0.5;
 
@@ -356,11 +376,9 @@ void Datagen::datagen(Datagen_Thread& datagen_thread) {
             if (!noisy && !in_check) {
                 game_fens.push_back({current_fen, objective_score});
             }
-
-            datagen_thread.game_length++;
         }
 
-        if (datagen_thread.game_length < minimum_game_length) continue;
+        if (state.game_ply < minimum_game_length) continue;
         if (game_result == -1.0) continue;
 
         datagen_thread.total_games++;
