@@ -12,10 +12,63 @@
 
 #include "incbin.h"
 
-INCBIN(nnue, ALTAIR_SRC_DIR "ceres-net.bin");
+#include <cstddef>
+#include <cstdlib>
 
-const NNUE_Params &original_nnue_parameters = *reinterpret_cast<const NNUE_Params *>(gnnueData);
-const NNUE_Params nnue_parameters = get_nnue_parameters();
+#ifndef ALTAIR_EVALFILE
+#define ALTAIR_EVALFILE ALTAIR_SRC_DIR "ceres-net.bin"
+#endif
+INCBIN(nnue, ALTAIR_EVALFILE);
+
+// Raw files can omit the trailing alignment padding. Read only the payload.
+const NNUE_Params nnue_parameters = [] {
+    NNUE_Params p;
+    constexpr size_t bytes = offsetof(NNUE_Params, output_bias) + sizeof(p.output_bias);
+    if (gnnueSize != bytes && gnnueSize != sizeof(p)) std::abort();
+    std::memcpy(&p, gnnueData, bytes);
+    if constexpr (MATERIAL_OUTPUT_BUCKETS > 1) {
+        const auto heads = p.output_weights;
+        for (size_t i = 0; i < 2 * LAYER1_SIZE; ++i)
+            for (size_t j = 0; j < MATERIAL_OUTPUT_BUCKETS; ++j)
+                p.output_weights[j * 2 * LAYER1_SIZE + i] = heads[i * MATERIAL_OUTPUT_BUCKETS + j];
+    }
+    return p;
+}();
+
+#ifdef __ARM_FEATURE_MATMUL_INT8
+namespace {
+struct alignas(64) Head8 {
+    bool valid = QA == 255 && CRELU_MIN == 0 && LAYER1_SIZE % 16 == 0;
+    alignas(64) std::array<int8_t, LAYER1_SIZE*2*MATERIAL_OUTPUT_BUCKETS> data;
+    Head8() {
+        for (size_t i=0; i<data.size(); ++i) {
+            auto x = nnue_parameters.output_weights[i];
+            if (x < -128 || x > 127) valid = false;
+            data[i] = static_cast<int8_t>(x);
+        }
+    }
+};
+const Head8 compact;
+
+inline int32_t flatten8(const int16_t* features, const int8_t* w) {
+    using namespace SIMD;
+    int32x4_t lo = vdupq_n_s32(0), hi = lo;
+    #pragma clang loop unroll_count(4)
+    for (size_t i=0; i<LAYER1_SIZE; i+=16) {
+        auto x = vld1q_s16(features+i);
+        auto y = vld1q_s16(features+i+8);
+        auto u = vqmovun_high_s16(vqmovun_s16(x), y);
+        auto p = vreinterpretq_u8_u16(vmull_u8(vget_low_u8(u), vget_low_u8(u)));
+        auto q = vreinterpretq_u8_u16(vmull_high_u8(u,u));
+        const auto weight = vld1q_s8(w+i);
+        lo = vusdotq_s32(lo, vuzp1q_u8(p,q), weight);
+        hi = vusdotq_s32(hi, vuzp2q_u8(p,q), weight);
+    }
+    return vaddvq_s32(vaddq_s32(lo,vshlq_n_s32(hi,8)));
+}
+} // namespace
+#endif
+
 
 void NNUE_State::push() {
     accumulator_stack.push_back(*current_accumulator);
@@ -29,24 +82,126 @@ void NNUE_State::pop() {
 
 
 void NNUE_State::reset_side(const Position& position, Color color) {
-    current_accumulator->init_side(nnue_parameters.feature_bias, color);
-
-    for (int piece = WHITE_PAWN; piece < static_cast<int>(EMPTY); piece++) {
-        Bitboard piece_bb = position.pieces[piece];
-        while (piece_bb) {
-            const Square square = poplsb(piece_bb);
-            update_feature_side<true>(static_cast<Piece>(piece), square, color);
-        }
+    auto& row = refresh[color][current_accumulator->king_buckets[color]];
+    if (!row.ready) {
+        row.values = nnue_parameters.feature_bias;
+        row.ready = true;
     }
+    for (int p=0; p<12; ++p) {
+        auto needed = position.pieces[p], prior = row.old[p];
+        if (prior == needed) continue;
+        row.old[p] = needed;
+        auto add = needed & ~prior, rem = prior & ~needed;
+        const auto index = [&](Square sq) {
+            auto [w, b] = get_feature_indices(Piece(p),sq);
+            return (color == WHITE ? w : b) * LAYER1_SIZE;
+        };
+        while (add) activate_all(row.values,index(poplsb(add)));
+        while (rem) deactivate_all(row.values,index(poplsb(rem)));
+    }
+    auto& dst=color==WHITE?current_accumulator->white:current_accumulator->black;
+    dst=row.values;
+
 }
 
 
+
+#ifdef __ARM_NEON
+namespace {
+template <bool Capture>
+inline int32_t coupled_side(int16_t* __restrict dst, const int16_t* parent,
+                             const int16_t* add, const int16_t* sub, const int16_t* victim,
+                             const int16_t* weight) {
+
+#ifdef __ARM_FEATURE_MATMUL_INT8
+    if (compact.valid) {
+        using namespace SIMD;
+        const auto* w=compact.data.data() + (weight-nnue_parameters.output_weights.data());
+        int32x4_t lo = vdupq_n_s32(0), hi = lo;
+        #pragma clang loop unroll_count(2)
+        for(size_t i=0;i<LAYER1_SIZE;i+=16) {
+            auto x = vsubq_s16(vaddq_s16(vld1q_s16(parent+i), vld1q_s16(add+i)), vld1q_s16(sub+i));
+            auto y = vsubq_s16(vaddq_s16(vld1q_s16(parent+i+8), vld1q_s16(add+i+8)), vld1q_s16(sub+i+8));
+            if constexpr (Capture) {
+                x = vsubq_s16(x, vld1q_s16(victim+i));
+                y = vsubq_s16(y, vld1q_s16(victim+i+8));
+            }
+            vst1q_s16(dst+i,x);
+            vst1q_s16(dst+i+8,y);
+            auto u = vqmovun_high_s16(vqmovun_s16(x), y);
+            auto p = vreinterpretq_u8_u16(vmull_u8(vget_low_u8(u), vget_low_u8(u)));
+            auto q = vreinterpretq_u8_u16(vmull_high_u8(u,u));
+            const auto weight8 = vld1q_s8(w+i);
+            lo = vusdotq_s32(lo, vuzp1q_u8(p,q), weight8);
+            hi = vusdotq_s32(hi, vuzp2q_u8(p,q), weight8);
+        }
+        return vaddvq_s32(vaddq_s32(lo,vshlq_n_s32(hi,8)));
+    }
+#endif
+    using namespace SIMD;
+    int32x4_t a = vdupq_n_s32(0), b = a, c = a, d = a;
+    const auto zero = vdupq_n_s16(0);
+    const auto cap = vdupq_n_s16(QA);
+    static_assert(LAYER1_SIZE % 16 == 0);
+    #pragma clang loop unroll_count(2)
+    for (size_t i=0; i<LAYER1_SIZE; i+=16) {
+        auto x = vsubq_s16(vaddq_s16(vld1q_s16(parent+i), vld1q_s16(add+i)), vld1q_s16(sub+i));
+        auto y = vsubq_s16(vaddq_s16(vld1q_s16(parent+i+8), vld1q_s16(add+i+8)), vld1q_s16(sub+i+8));
+        if constexpr (Capture) {
+            x = vsubq_s16(x, vld1q_s16(victim+i));
+            y = vsubq_s16(y, vld1q_s16(victim+i+8));
+        }
+        vst1q_s16(dst+i,x);
+        vst1q_s16(dst+i+8,y);
+        x = vminq_s16(vmaxq_s16(x,zero),cap);
+        y = vminq_s16(vmaxq_s16(y,zero),cap);
+        const auto xw = vmulq_s16(x, vld1q_s16(weight+i));
+        const auto yw = vmulq_s16(y, vld1q_s16(weight+i+8));
+        a = vmlal_s16(a,vget_low_s16(x),vget_low_s16(xw));
+        b = vmlal_high_s16(b,x,xw);
+        c = vmlal_s16(c,vget_low_s16(y),vget_low_s16(yw));
+        d = vmlal_high_s16(d,y,yw);
+    }
+    return vaddvq_s32(vaddq_s32(vaddq_s32(a,b),vaddq_s32(c,d)));
+}
+
+template<bool Capture>
+inline int32_t coupled_update(Accumulator<LAYER1_SIZE>* a, int output_bucket, Color color) {
+    const auto w = nnue_parameters.feature_weights.data();
+    const auto& [d, s, v] = a->delta;
+    const int16_t* head = nnue_parameters.output_weights.data() + output_bucket*2*LAYER1_SIZE;
+    const int32_t x = coupled_side<Capture>(a->white.data(), a[-1].white.data(),
+                     w+d.first*LAYER1_SIZE,w+s.first*LAYER1_SIZE,
+                     Capture ? w+v.first*LAYER1_SIZE : nullptr,
+                     head + color*LAYER1_SIZE);
+    const int32_t y = coupled_side<Capture>(a->black.data(), a[-1].black.data(),
+                     w+d.second*LAYER1_SIZE,w+s.second*LAYER1_SIZE,
+                     Capture ? w+v.second*LAYER1_SIZE : nullptr,
+                     head + (~color)*LAYER1_SIZE);
+    a->pending = 0;
+    return static_cast<int32_t>(uint32_t(x)+uint32_t(y))/QA;
+}
+}
+#endif
 Score NNUE_State::evaluate(const Position& position, Color color) const {
 
     const int output_bucket = (popcount(position.all_pieces) - 2) / MATERIAL_OUTPUT_BUCKET_DIVISOR;
+#ifdef __ARM_NEON
+    auto a = current_accumulator;
+    if (a->pending && !a[-1].pending) {
+        const auto out = a->pending == 1
+          ? coupled_update<false>(a,output_bucket,color)
+          : coupled_update<true>(a,output_bucket,color);
+        return (out + nnue_parameters.output_bias[output_bucket]) * SCALE / QAB;
+    }
+#endif
+    materialize();
+
 
     constexpr auto flatten = []() {
-        if constexpr (SIMD::ARCH == SIMD::Arch::AUTO) return screlu_flatten;
+        if constexpr (SIMD::ARCH == SIMD::Arch::AUTO ||
+                      LAYER1_SIZE % std::max<size_t>(1, SIMD::REGISTER_SIZE) != 0)
+            return screlu_flatten;
         return screlu_flatten_simd;
     }();
 
@@ -93,6 +248,38 @@ int32_t NNUE_State::screlu_flatten_simd(const std::array<int16_t, LAYER1_SIZE> &
                                         const std::array<int16_t, LAYER1_SIZE> &opp,
                                         const std::array<int16_t, LAYER1_SIZE * 2 * MATERIAL_OUTPUT_BUCKETS> &weights,
                                         int output_bucket) {
+
+#ifdef __ARM_FEATURE_MATMUL_INT8
+    if (&weights==&nnue_parameters.output_weights && compact.valid) {
+        const auto* w = compact.data.data() + output_bucket * 2 * LAYER1_SIZE;
+        const int32_t x = flatten8(our.data(), w);
+        const int32_t y = flatten8(opp.data(), w+LAYER1_SIZE);
+        return static_cast<int32_t>(uint32_t(x)+uint32_t(y))/QA;
+    }
+#endif
+
+#ifdef __ARM_NEON
+    // Exact mod-2^16 products and mod-2^32 reduction, matching the source.
+    // Fuse the widening multiply into four independent accumulation chains.
+    using namespace SIMD;
+    const int16_t* w = weights.data() + output_bucket * 2 * LAYER1_SIZE;
+    int32x4_t a = vdupq_n_s32(0), b = a, c = a, d = a;
+    const auto zero = vdupq_n_s16(0);
+    const auto cap = vdupq_n_s16(QA);
+    static_assert(LAYER1_SIZE % 8 == 0);
+    #pragma clang loop unroll_count(4)
+    for (size_t i = 0; i < LAYER1_SIZE; i += 8) {
+        const auto x = vminq_s16(vmaxq_s16(vld1q_s16(our.data()+i), zero), cap);
+        const auto y = vminq_s16(vmaxq_s16(vld1q_s16(opp.data()+i), zero), cap);
+        const auto xw = vmulq_s16(x, vld1q_s16(w+i));
+        const auto yw = vmulq_s16(y, vld1q_s16(w+LAYER1_SIZE+i));
+        a = vmlal_s16(a, vget_low_s16(x), vget_low_s16(xw));
+        b = vmlal_high_s16(b, x, xw);
+        c = vmlal_s16(c, vget_low_s16(y), vget_low_s16(yw));
+        d = vmlal_high_s16(d, y, yw);
+    }
+    return vaddvq_s32(vaddq_s32(vaddq_s32(a,b),vaddq_s32(c,d))) / QA;
+#else
     auto sum = SIMD::vec_int32_zero();
     const int offset_1 = output_bucket * 2 * LAYER1_SIZE;
     const int offset_2 = offset_1 + LAYER1_SIZE;
@@ -120,10 +307,12 @@ int32_t NNUE_State::screlu_flatten_simd(const std::array<int16_t, LAYER1_SIZE> &
     }
 
     return SIMD::vec_int32_hadd(sum) / QA;
+#endif
 }
 
 void NNUE_State::reset_nnue(const Position& position) {
     accumulator_stack.clear();
+    for (auto& side:refresh) for(auto& r:side) { r.ready=false; std::fill_n(r.old,12,0); }
     current_accumulator = &accumulator_stack.emplace_back();
 
     current_accumulator->init(nnue_parameters.feature_bias);

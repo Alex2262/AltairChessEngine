@@ -46,6 +46,8 @@ struct State {
     Hash current_minor_hash_key = 0ULL;
 
     Bitboard threats = 0ULL;
+    Bitboard saved_ours = 0ULL;
+    Bitboard saved_theirs = 0ULL;
 
     Square current_ep_square = NO_SQUARE;
     uint8_t current_castle_ability_bits = 0;
@@ -150,7 +152,7 @@ public:
     bool make_move(Move move, State& state, Ply& fifty_move);
     void undo_move(Move move, State& state, Ply& fifty_move);
 
-    void update_nnue(State& state);
+    void update_nnue(State& state, bool defer = false);
 
     template<Movegen movegen>
     void get_pawn_moves(FixedVector<ScoredMove, MAX_MOVES>& current_scored_moves) const;

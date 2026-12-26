@@ -41,14 +41,12 @@ void Engine::resize_tt(uint64_t mb) {
 
 // Clear the transposition table
 void Engine::clear_tt() {
-    for (TT_Entry& tt_entry : transposition_table) {
-        tt_entry.key = 0;
-        tt_entry.score = SCORE_NONE;
-        tt_entry.evaluation = NO_EVALUATION;
-        tt_entry.move = NO_MOVE;
-        tt_entry.depth = 0;
-        tt_entry.flag = 0;
-        tt_entry.pv_node = false;
+    static_assert(sizeof(TT_Entry)==24);
+    // A single search owner can invalidate the old table in constant time.
+    // Shared searches start with a fully cleared table and no lazy resets.
+    if (++generation == 0 || num_threads > 1) {
+        generation = 0;
+        for (TT_Entry& slot : transposition_table) slot = {};
     }
 }
 
@@ -68,7 +66,8 @@ void Engine::reset() {
     }
 
     std::memset(pv_length, 0, sizeof(pv_length));
-    std::memset(pv_table, 0, sizeof(pv_table));
+    if (!root_only()) std::memset(pv_table, 0, sizeof(pv_table));
+    else pv_table[0][0] = NO_MOVE;
 
 #ifdef SHOW_STATISTICS
     search_results.alpha_raised_count = 0;
@@ -104,7 +103,8 @@ void Engine::new_game() {
     stopped = true;
 
     std::memset(pv_length, 0, sizeof(pv_length));
-    std::memset(pv_table, 0, sizeof(pv_table));
+    if (!root_only()) std::memset(pv_table, 0, sizeof(pv_table));
+    else pv_table[0][0] = NO_MOVE;
     clear_tt();
 }
 
@@ -174,7 +174,7 @@ Score Thread_State::correct_evaluation(Score evaluation) {
 // Probes the transposition table for a matching entry based on the position's hash key and other factors.
 short Engine::probe_tt_entry(int thread_id, Hash hash_key, Score alpha, Score beta, Ply depth,
                              TT_Entry& return_entry) {
-    const TT_Entry& tt_entry = transposition_table[hash_key & (transposition_table.size() - 1)];
+    const TT_Entry& tt_entry = visible_entry(transposition_table[hash_key & (transposition_table.size() - 1)]);
 
     if (tt_entry.key == hash_key) {
         return_entry.move = tt_entry.move;
@@ -182,6 +182,9 @@ short Engine::probe_tt_entry(int thread_id, Hash hash_key, Score alpha, Score be
         return_entry.flag = tt_entry.flag;
 
         return_entry.score = tt_entry.score;
+        // A matching key supplies the raw static score irrespective of the
+        // search bound. On a miss the caller's local default is NO_EVALUATION.
+        if (num_threads == 1 && use_nnue) return_entry.evaluation = tt_entry.evaluation;
 
         // Adjust mate scores based on ply
         if (return_entry.score < -MATE_BOUND) return_entry.score += thread_states[thread_id].search_ply;
@@ -205,7 +208,7 @@ short Engine::probe_tt_entry(int thread_id, Hash hash_key, Score alpha, Score be
 void Engine::record_tt_entry(int thread_id, Hash hash_key, Score score, short tt_flag, Move move, Ply depth,
                              Score static_eval, bool tt_pv) {
 
-    TT_Entry& tt_entry = transposition_table[hash_key & (transposition_table.size() - 1)];
+    TT_Entry& tt_entry = writable_entry(transposition_table[hash_key & (transposition_table.size() - 1)]);
 
     if      (score < -MATE_BOUND) score -= thread_states[thread_id].search_ply;
     else if (score >  MATE_BOUND) score += thread_states[thread_id].search_ply;
@@ -230,7 +233,7 @@ void Engine::record_tt_entry(int thread_id, Hash hash_key, Score score, short tt
 // Probes the transposition table for a matching entry (only for quiescence search)
 short Engine::probe_tt_entry_q(int thread_id, Hash hash_key, Score alpha, Score beta,
                                TT_Entry& return_entry) {
-    const TT_Entry& tt_entry = transposition_table[hash_key & (transposition_table.size() - 1)];
+    const TT_Entry& tt_entry = visible_entry(transposition_table[hash_key & (transposition_table.size() - 1)]);
 
     if (tt_entry.key == hash_key) {
         return_entry.move  = tt_entry.move;
@@ -255,7 +258,7 @@ short Engine::probe_tt_entry_q(int thread_id, Hash hash_key, Score alpha, Score 
 // Records an entry to the transposition table (only for quiescence search)
 void Engine::record_tt_entry_q(int thread_id, Hash hash_key, Score score, short tt_flag, Move move,
                                Score static_eval, bool tt_pv) {
-    TT_Entry& tt_entry = transposition_table[hash_key & (transposition_table.size() - 1)];
+    TT_Entry& tt_entry = writable_entry(transposition_table[hash_key & (transposition_table.size() - 1)]);
 
     if      (score < -MATE_BOUND) score -= thread_states[thread_id].search_ply;
     else if (score >  MATE_BOUND) score += thread_states[thread_id].search_ply;
@@ -277,14 +280,14 @@ void Engine::record_tt_entry_q(int thread_id, Hash hash_key, Score score, short 
 
 // Probes the transposition table for an evaluation
 Score Engine::probe_tt_evaluation(Hash hash_key) {
-    const TT_Entry& tt_entry = transposition_table[hash_key % transposition_table.size()];
+    const TT_Entry& tt_entry = visible_entry(transposition_table[hash_key & (transposition_table.size() - 1)]);
     if (tt_entry.key == hash_key && tt_entry.evaluation != NO_EVALUATION) return tt_entry.evaluation;
     return NO_EVALUATION;
 }
 
 // Prefetching for cache
 void Engine::tt_prefetch_read(Hash hash_key) {
-    __builtin_prefetch(&transposition_table[hash_key % transposition_table.size()]);
+    __builtin_prefetch(&transposition_table[hash_key & (transposition_table.size() - 1)]);
 }
 
 
@@ -508,7 +511,7 @@ Score qsearch(Engine& engine, Score alpha, Score beta, Ply depth, int thread_id)
         legal_moves++;
 #endif
 
-        position.update_nnue(position.state_stack[thread_state.search_ply]);
+        position.update_nnue(position.state_stack[thread_state.search_ply], true);
 
         thread_state.node_count++;
         thread_state.search_ply++;
@@ -668,9 +671,10 @@ Score negamax(Engine& engine, Score alpha, Score beta, Ply depth, bool do_null, 
 
     // Save the current evaluation
     if (!in_check) {
-        raw_eval = engine.probe_tt_evaluation(position.hash_key);
-        if (singular_search) raw_eval = position.state_stack[thread_state.search_ply - 1].static_eval;
-        if (eval == NO_EVALUATION) raw_eval = engine.evaluate(thread_id);
+        // Preserve the original fresh evaluation in exclusion searches.
+        // The parent's static_eval already contains a correction.
+        if (!singular_search) raw_eval = tt_entry.evaluation;
+        if (raw_eval == NO_EVALUATION) raw_eval = engine.evaluate(thread_id);
 
         eval = thread_state.correct_evaluation(raw_eval);
         position.state_stack[thread_state.search_ply].static_eval = eval;
@@ -973,7 +977,7 @@ Score negamax(Engine& engine, Score alpha, Score beta, Ply depth, bool do_null, 
         Ply new_depth = depth + extension - 1;
 
         // Prepare for recursive searching
-        position.update_nnue(position.state_stack[thread_state.search_ply]);
+        position.update_nnue(position.state_stack[thread_state.search_ply], true);
 
         const bool move_gives_check = position.is_attacked(position.get_king_pos(position.side), position.side);
         const bool is_killer_move   = informative_move == thread_state.killer_moves[0][thread_state.search_ply] ||
@@ -1084,8 +1088,10 @@ Score negamax(Engine& engine, Score alpha, Score beta, Ply depth, bool do_null, 
                     += thread_state.node_count - current_nodes;
             }
 
-            // Write moves into the PV table
-            if (thread_id == 0) {
+            // Only the root move is consumed in single-PV, silent searches.
+            if (engine.root_only()) {
+                if (root && thread_id == 0) engine.pv_table[0][0] = move;
+            } else if (thread_id == 0) {
                 engine.pv_table[thread_state.search_ply][thread_state.search_ply] = move;
 
                 for (int next_ply = thread_state.search_ply + 1; next_ply < engine.pv_length[thread_state.search_ply + 1]; next_ply++) {
@@ -1455,9 +1461,11 @@ void iterative_search(Engine& engine, int thread_id) {
     engine.search_results.node_count    = total_nodes;
     engine.search_results.best_move     = best_move;
 
-    if (thread_id == 0) {
-        std::string best_move_str = best_move.get_uci(position);
-        if (engine.print_thinking) std::cout << "bestmove " << best_move_str << std::endl;
+    if (thread_id == 0 && engine.print_thinking) {
+        // An immediate stop may arrive before depth one has produced a move.
+        if (best_move == NO_MOVE && !engine.root_moves.empty())
+            best_move = Move(*engine.root_moves.begin());
+        std::cout << "bestmove " << (best_move == NO_MOVE ? "0000" : best_move.get_uci(position)) << std::endl;
     }
 
     thread_state.terminated = true;
@@ -1488,11 +1496,15 @@ void lazy_smp_search(Engine& engine) {
 
 
 void search(Engine& engine) {
-    Thread_State& thread_state = engine.thread_states[0];
-    Position&     position     = thread_state.position;
-
     engine.reset();
     engine.stopped = false;
+    search_prepared(engine);
+}
+
+
+void search_prepared(Engine& engine) {
+    Thread_State& thread_state = engine.thread_states[0];
+    Position&     position     = thread_state.position;
 
     auto start_time   = std::chrono::high_resolution_clock::now();
     engine.start_time = std::chrono::duration_cast<std::chrono::milliseconds>

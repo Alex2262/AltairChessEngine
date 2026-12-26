@@ -54,11 +54,35 @@ endif
 
 OUT := $(EXE)$(SUFFIX)
 TEST_OUT := tests/heap_test$(SUFFIX)
+BUILD := build/$(notdir $(OUT))
+OBJECTS := $(patsubst src/%.cpp,$(BUILD)/%.o,$(SOURCES))
+LIB_OBJECTS := $(filter-out $(BUILD)/main.o,$(OBJECTS))
 
-make:
-	$(CXX) $(CXXFLAGS) -o $(OUT) $(SOURCES)
+# The same revision can be built with two different networks by OpenBench.
+# Rebuild all translation units together, even when reusing the output name.
+.PHONY: make pgo prepare selfplay
+make: $(OBJECTS)
+	$(CXX) $(CXXFLAGS) -o "$(OUT)" $^
 
-pgo:
+$(BUILD)/%.o: src/%.cpp prepare
+	$(CXX) $(filter-out -fuse-ld=lld -static,$(CXXFLAGS)) -c $< -o $@
+
+ifneq ($(origin EVALFILE),undefined)
+    export EVALFILE
+    PYTHON ?= $(if $(filter Windows_NT,$(OS)),python,python3)
+    CXXFLAGS += -include $(BUILD)/network.h
+    PACK_NET = $(PYTHON) tools/build_nnue.py "$(BUILD)"
+endif
+
+prepare:
+	mkdir -p "$(BUILD)"
+	$(PACK_NET)
+
+SELFPLAY_EXE ?= selfplay
+selfplay: $(LIB_OBJECTS)
+	$(CXX) $(CXXFLAGS) -Isrc -o "$(SELFPLAY_EXE)$(SUFFIX)" tools/selfplay.cpp $^
+
+pgo: prepare
 ifeq ($(PGO), true)
 	$(CXX) $(CXXFLAGS) -fprofile-instr-generate -o $(OUT) $(SOURCES)
 
@@ -78,14 +102,14 @@ else
 endif
 
 tests: $(TEST_OUT)
-$(TEST_OUT):
-	$(CXX) $(TEST_CXXFLAGS) -o $(TEST_OUT) $(TEST_SOURCES) $(ENGINE_LIB_SOURCES)
+$(TEST_OUT): prepare
+	$(CXX) $(filter-out -flto -DNDEBUG,$(CXXFLAGS)) $(TEST_CXXFLAGS) -o $(TEST_OUT) $(TEST_SOURCES) $(ENGINE_LIB_SOURCES)
 
 test: $(TEST_OUT)
 	./$(TEST_OUT)
 
 .PHONY: test-positions
-test-positions:
+test-positions: prepare
 	$(CXX) $(filter-out -flto -DNDEBUG,$(CXXFLAGS)) -Isrc tests/dfrc_test.cpp \
 		src/position.cpp src/move.cpp src/bitboard.cpp src/useful.cpp src/nnue.cpp -o $(EXE)-dfrc-test$(SUFFIX)
 	"$(abspath $(EXE)-dfrc-test$(SUFFIX))"
@@ -94,5 +118,5 @@ test-positions:
 	"$(abspath $(EXE)-repetition-test$(SUFFIX))"
 
 clean:
-	rm -rf *.o
+	rm -f $(OBJECTS) $(BUILD)/net.bin $(BUILD)/network.h *.o
 

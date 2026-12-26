@@ -146,29 +146,24 @@ MaxHeap::MaxHeap() {
     ordered = false;
 }
 
-bool MaxHeap::comp(FixedVector<ScoredMove, MAX_MOVES>& scored_moves, int ind1, int ind2) {
-    const int r1 = start + ind1;
-    const int r2 = start + ind2;
-    const Score s1 = scored_moves[r1].score;
-    const Score s2 = scored_moves[r2].score;
-
-    return s1 > s2 || (s1 == s2 && scored_moves[r1].move.internal_move() < scored_moves[r2].move.internal_move());
-}
-
 void MaxHeap::sift_down(FixedVector<ScoredMove, MAX_MOVES>& scored_moves, int parent) {
-    while (true) {
-        int largest = parent;
-        const int c1 = parent * 2 + 1;
-        const int c2 = parent * 2 + 2;
+    const auto higher_priority = [](const ScoredMove& a, const ScoredMove& b) {
+        if (a.score != b.score) return a.score > b.score;
+        return a.move.internal_move() < b.move.internal_move();
+    };
 
-        if (c1 < current_size && comp(scored_moves, c1, largest)) largest = c1;
-        if (c2 < current_size && comp(scored_moves, c2, largest)) largest = c2;
-
-        if (largest == parent) break;
-
-        std::swap(scored_moves[start + parent], scored_moves[start + largest]);
-        parent = largest;
+    // Pull children up, then write the displaced move once at its final slot.
+    const ScoredMove item = scored_moves[start + parent];
+    while (2 * parent + 1 < current_size) {
+        int child = 2 * parent + 1;
+        if (child + 1 < current_size &&
+            higher_priority(scored_moves[start + child + 1], scored_moves[start + child]))
+            ++child;
+        if (!higher_priority(scored_moves[start + child], item)) break;
+        scored_moves[start + parent] = scored_moves[start + child];
+        parent = child;
     }
+    scored_moves[start + parent] = item;
 }
 
 void MaxHeap::heapify(FixedVector<ScoredMove, MAX_MOVES>& scored_moves, int p_start) {

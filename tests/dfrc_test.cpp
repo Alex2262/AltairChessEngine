@@ -151,6 +151,11 @@ void castles() {
 void rook_rights() {
     Position p, reference;
     p.fischer_random_chess = reference.fischer_random_chess = true;
+    // Other rooks may have moved off the home rank since the opening.
+    p.set_fen("1rk5/7r/8/8/8/8/R7/5KR1 w Kq - 0 1");
+    require(p.starting_rook_pos[WHITE][0] == g1 && p.starting_rook_pos[BLACK][1] == b8,
+            "X-FEN must select the home-rank rook");
+    require(p.get_fen(0) == "1rk5/7r/8/8/8/8/R7/5KR1 w Kq - 0", "last rank in FEN");
     for (bool capture : {false, true}) {
         const std::string before = capture ? "4k1r1/8/8/8/8/8/8/1R2K1R1 b GBg - 0 1"
                                            : "4k1r1/8/8/8/8/8/8/1R2K1R1 w GBg - 0 1";

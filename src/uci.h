@@ -11,7 +11,7 @@ class UCI {
 
 public:
     UCI() = default;
-    ~UCI() = default;
+    ~UCI() { stop_search(); }
 
     std::string msg{};
     std::vector<std::string> tokens{};
@@ -23,6 +23,7 @@ public:
 
     void initialize_uci() const;
     void parse_position();
+    void stop_search();
     void parse_go();
     void uci_loop();
 };

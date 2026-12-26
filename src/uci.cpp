@@ -69,7 +69,9 @@ void UCI::parse_position() {
     else return;
 
     engine->thread_states[0].fifty_move = fen_info.fifty_move_counter;
-    engine->thread_states[0].base_full_moves = fen_info.full_move_counter;
+    auto& state = engine->thread_states[0];
+    state.base_full_moves = fen_info.full_move_counter;
+    state.repetition_table[0] = position.repetition_key();
 
     if (static_cast<int>(tokens.size()) <= next_idx || tokens[next_idx] != "moves") return;
 
@@ -77,19 +79,33 @@ void UCI::parse_position() {
         Move move = Move(position, tokens[i]);
         last_move = move;
 
-        position.make_move(move, position.state_stack[0], engine->thread_states[0].fifty_move);
+        position.set_state(position.state_stack[0], state.fifty_move);
+        if (!position.make_move(move, position.state_stack[0], state.fifty_move)) {
+            position.undo_move(move, position.state_stack[0], state.fifty_move);
+            return;
+        }
         position.update_nnue(position.state_stack[0]);
 
-        engine->thread_states[0].game_ply++;
-        engine->thread_states[0].repetition_table[engine->thread_states[0].game_ply] = position.hash_key;
+        state.repetition_table[++state.game_ply] = position.repetition_key();
     }
 }
 
 
+void UCI::stop_search() {
+    engine->stopped = true;
+    for (auto& worker : search_threads)
+        if (worker.joinable()) worker.join();
+    search_threads.clear();
+}
+
+
 void UCI::parse_go() {
+    stop_search();
 
     Position& position = engine->thread_states[0].position;
 
+    engine->hard_node_limit = engine->soft_node_limit = 0;
+    engine->max_depth = MAX_AB_DEPTH - 1;
     Ply d = 0, perft_depth = 0;
     double wtime = 0, btime = 0, winc = 0, binc = 0, movetime = 0;
     long movestogo = 0;
@@ -142,17 +158,10 @@ void UCI::parse_go() {
 
     if (d) engine->max_depth = d;
 
-    engine->stopped = true;
-    if (!search_threads.empty()) {
-        search_threads[0].join();
-
-        while (!engine->thread_states[0].terminated);  // to prevent some stupid exceptions
-        if (engine->thread_states[0].terminated) search_threads.erase(search_threads.end() - 1);
-    }
-
-    search_threads.emplace_back(search, std::ref(*engine));
-
-    //iterative_search(engine, position);
+    // Reset before launch so a queued stop or quit cannot be lost at startup.
+    engine->reset();
+    engine->stopped = false;
+    search_threads.emplace_back(search_prepared, std::ref(*engine));
 }
 
 
@@ -164,18 +173,11 @@ void UCI::uci_loop() {
 
         tokens = split(msg, ' ');
 
-        if (msg == "quit") {
-            break;
-        }
+        if (tokens.empty()) continue;
+        if (tokens[0] == "quit") break;
 
-        if (msg == "stop") {
-            engine->stopped = true;
-            if (!search_threads.empty()) {
-                search_threads[0].join();
-
-                while (!engine->thread_states[0].terminated);  // to prevent some stupid exceptions
-                if (engine->thread_states[0].terminated) search_threads.erase(search_threads.end() - 1);
-            }
+        if (tokens[0] == "stop") {
+            stop_search();
         }
 
         else if (msg == "uci") {
@@ -213,10 +215,16 @@ void UCI::uci_loop() {
 
             }
 #endif
+#ifdef ALTAIR_NETWORK_ID
+            std::cout << "info string NNUE " ALTAIR_NETWORK_ID << std::endl;
+#else
+            std::cout << "info string NNUE bundled Ceres" << std::endl;
+#endif
             std::cout << "uciok" << std::endl;
         }
 
         else if (tokens[0] == "setoption" && tokens.size() >= 5) {
+            stop_search();
             if (tokens[2] == "Hash") {
                 int mb = std::stoi(tokens[4]);
                 mb = std::clamp<int>(mb, 1, 32768);
@@ -228,6 +236,9 @@ void UCI::uci_loop() {
             else if (tokens[2] == "Threads") {
                 engine->num_threads = std::clamp(std::stoi(tokens[4]), 1, 1024);
                 engine->thread_states.resize(engine->num_threads);
+                if (engine->num_threads > 1) engine->clear_tt();
+                // A vector relocation can invalidate the position's accumulator pointer.
+                engine->thread_states[0].position.ensure_stable();
             }
 
             else if (tokens[2] == "UCI_Chess960") {
@@ -239,7 +250,9 @@ void UCI::uci_loop() {
             }
 
             else if (tokens[2] == "UseNNUE") {
-                engine->use_nnue = tokens[4] == "true";
+                const bool enabled = tokens[4] == "true";
+                if (enabled != engine->use_nnue) engine->clear_tt();
+                engine->use_nnue = enabled;
             }
 
             else if (tokens[2] == "MultiPV") {
@@ -272,12 +285,14 @@ void UCI::uci_loop() {
         }
 
         else if (msg == "ucinewgame") {
+            stop_search();
             Position& position = engine->thread_states[0].position;
             position.set_fen(START_FEN.data());
             engine->new_game();
         }
 
         else if (tokens[0] == "position") {
+            stop_search();
             parse_position();
         }
 
@@ -286,10 +301,12 @@ void UCI::uci_loop() {
         }
 
         else if (tokens[0] == "bench") {
+            stop_search();
             run_bench(*engine, BENCH_DEPTH);
         }
 
         else if (tokens[0] == "stats") {
+            stop_search();
 
 #ifdef SHOW_STATISTICS
             print_statistics(engine->search_results);
@@ -303,18 +320,24 @@ void UCI::uci_loop() {
         }
 
         else if (tokens[0] == "evaluate") {
+            stop_search();
             Score evaluation = engine->evaluate(0);
             std::cout << evaluation << std::endl;
         }
 
         else if (tokens[0] == "see") {
+            stop_search();
             Position& position = engine->thread_states[0].position;
             std::cout << get_static_exchange_evaluation(position, Move(position, tokens[1]), 1) << std::endl;
         }
 
         else if (tokens[0] == "fen") {
+            stop_search();
             Position& position = engine->thread_states[0].position;
-            std::cout << position.get_fen(engine->thread_states[0].fifty_move) << std::endl;
+            const auto& state = engine->thread_states[0];
+            const int full_move = state.base_full_moves + (state.game_ply + (position.side == WHITE)) / 2;
+            std::cout << position.get_fen(state.fifty_move) << ' ' << full_move << std::endl;
         }
     }
+    stop_search();
 }

@@ -13,10 +13,16 @@
 class Position;
 
 inline constexpr size_t INPUT_SIZE = 768;
+#ifdef ALTAIR_DUAL_WIDTH
+inline constexpr size_t LAYER1_SIZE = ALTAIR_DUAL_WIDTH;
+inline constexpr size_t KING_INPUT_BUCKETS = 1;
+inline constexpr size_t MATERIAL_OUTPUT_BUCKETS = 1;
+#else
 inline constexpr size_t LAYER1_SIZE = 1024;
 
 inline constexpr size_t KING_INPUT_BUCKETS = 5;
 inline constexpr size_t MATERIAL_OUTPUT_BUCKETS = 8;
+#endif
 inline constexpr int    MATERIAL_OUTPUT_BUCKET_DIVISOR = 32 / MATERIAL_OUTPUT_BUCKETS;
 
 inline constexpr int16_t CRELU_MIN = 0;
@@ -31,7 +37,8 @@ inline constexpr int16_t QAB = QA * QB;
 inline const auto CRELU_MIN_VEC = SIMD::get_int16_vec(CRELU_MIN);
 inline const auto QA_VEC        = SIMD::get_int16_vec(QA);
 
-inline const int KING_BUCKET_MAP[64] = {
+inline constexpr int KING_BUCKET_MAP[64] = {
+#ifndef ALTAIR_DUAL_WIDTH
         0, 0, 0, 1, 1, 2, 2, 2,
         0, 0, 1, 1, 1, 1, 2, 2,
         0, 3, 3, 3, 4, 4, 4, 2,
@@ -40,6 +47,7 @@ inline const int KING_BUCKET_MAP[64] = {
         3, 3, 3, 3, 4, 4, 4, 4,
         3, 3, 3, 3, 4, 4, 4, 4,
         3, 3, 3, 3, 4, 4, 4, 4,
+#endif
 };
 
 struct alignas(64) NNUE_Params {
@@ -49,29 +57,6 @@ struct alignas(64) NNUE_Params {
     std::array<int16_t, MATERIAL_OUTPUT_BUCKETS> output_bias;
 };
 
-extern const NNUE_Params& original_nnue_parameters;
-
-inline const NNUE_Params get_nnue_parameters() {
-    NNUE_Params parameters;
-    parameters.feature_bias = original_nnue_parameters.feature_bias;
-    parameters.feature_weights = original_nnue_parameters.feature_weights;
-    parameters.output_bias = original_nnue_parameters.output_bias;
-    parameters.output_weights = {};
-
-    // Transpose Output Weights
-    const int original_rows = 2 * LAYER1_SIZE;
-    const int original_cols = MATERIAL_OUTPUT_BUCKETS;
-
-    for (int i = 0; i < original_rows; i++) {
-        for (int j = 0; j < original_cols; j++) {
-            parameters.output_weights[j * original_rows + i] =
-                    original_nnue_parameters.output_weights[i * original_cols + j];
-        }
-    }
-
-    return parameters;
-}
-
 extern const NNUE_Params nnue_parameters;
 
 template <size_t hidden_size>
@@ -79,7 +64,14 @@ struct alignas(64) Accumulator {
 
     std::array<int, 2> king_buckets {0, 0};
 
-    std::array<int16_t, hidden_size> white;
+
+    // Avoid zero-filling a frame before overwriting its entire payload.
+    Accumulator() noexcept {}
+    // [output white, output black] for added, removed and optional victim.
+    std::array<std::pair<size_t,size_t>,3> delta;
+    unsigned pending = 0;
+
+    alignas(64) std::array<int16_t, hidden_size> white;
     std::array<int16_t, hidden_size> black;
 
     inline void init(std::span<const int16_t, hidden_size> bias) {
@@ -110,6 +102,50 @@ public:
     std::vector<Accumulator<LAYER1_SIZE>> accumulator_stack{};
     Accumulator<LAYER1_SIZE> *current_accumulator{};
 
+
+    // Each lane is assigned exactly once. The narrowed result preserves
+    // the low 16 bits of the original sequence of non-saturating updates.
+    template <bool Capture>
+    static inline void update_vec(int16_t* __restrict dst, const int16_t* __restrict src,
+                                  const int16_t* add, const int16_t* sub, const int16_t* victim) {
+        for (size_t i = 0; i < LAYER1_SIZE; ++i) {
+            int v = src[i] + add[i] - sub[i];
+            if constexpr (Capture) v -= victim[i];
+            dst[i] = static_cast<int16_t>(v);
+        }
+    }
+
+    template <bool Capture>
+    static inline void realize(Accumulator<LAYER1_SIZE>* acc) {
+        const auto w = nnue_parameters.feature_weights.data();
+        const auto& [d, s, v] = acc->delta;
+        update_vec<Capture>(acc->white.data(), acc[-1].white.data(),
+                            w+d.first*LAYER1_SIZE, w+s.first*LAYER1_SIZE,
+                            Capture ? w+v.first*LAYER1_SIZE : nullptr);
+        update_vec<Capture>(acc->black.data(), acc[-1].black.data(),
+                            w+d.second*LAYER1_SIZE, w+s.second*LAYER1_SIZE,
+                            Capture ? w+v.second*LAYER1_SIZE : nullptr);
+        acc->pending = 0;
+    }
+
+    inline void materialize() const {
+        auto a = current_accumulator;
+        if (!a->pending) return;
+        while (a[-1].pending) --a;
+        for (;;) {
+            if (a->pending == 1) realize<false>(a); else realize<true>(a);
+            if (a == current_accumulator) break;
+            ++a;
+        }
+    }
+
+    // A private refresh cache per side and king region, populated on first use.
+    struct alignas(64) Refresh {
+        std::array<int16_t,LAYER1_SIZE> values{};
+        uint64_t old[12]{};
+        bool ready=false;
+    };
+    std::array<std::array<Refresh,KING_INPUT_BUCKETS>,2> refresh;
     void push();
     void pop();
 

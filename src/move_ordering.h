@@ -41,7 +41,6 @@ private:
     int current_size;
     int start;
 
-    bool comp(FixedVector<ScoredMove, MAX_MOVES>& scored_moves, int ind1, int ind2);
     void sift_down(FixedVector<ScoredMove, MAX_MOVES>& scored_moves, int parent);
 
 public:

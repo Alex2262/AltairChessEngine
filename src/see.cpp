@@ -64,34 +64,38 @@ Score get_static_exchange_evaluation(Position& position, Move move, Score thresh
     Bitboard horizontal_attackers = position.get_pieces(WHITE_ROOK) | position.get_pieces(BLACK_ROOK) |
                                     position.get_pieces(WHITE_QUEEN) | position.get_pieces(BLACK_QUEEN);
 
-    Color original_side = position.side;
-    position.side = ~position.side;
+    // The exchange only removes attackers. Filter the root color masks
+    // through occupancy and keep the simulated side local.
+    Color next = ~position.side;
+    const auto pieces_for = [&](Color color) {
+        return color == position.side ? position.our_pieces : position.opp_pieces;
+    };
 
     while (true) {
 
         // Removed used pieces from attackers
         attackers &= occupancy;
 
-        Bitboard our_attackers = attackers & position.get_our_pieces();
+        Bitboard our_attackers = attackers & pieces_for(next);
         if (!our_attackers) break; // No attacking piece was found
 
         PieceType cheapest_attacker = KING;
         for (int piece = PAWN; piece < static_cast<int>(KING); piece++) {
-            if (our_attackers & position.get_pieces(static_cast<PieceType>(piece), position.side)) {
+            if (our_attackers & position.get_pieces(static_cast<PieceType>(piece), next)) {
                 cheapest_attacker = static_cast<PieceType>(piece);
                 break;
             }
         }
 
-        position.side = ~position.side;
+        next = ~next;
 
         exchange_value = -exchange_value - 1 - SEE_values[cheapest_attacker];
         if (exchange_value >= 0) {
-            if (cheapest_attacker == KING && (attackers & position.get_our_pieces())) position.side = ~position.side;
+            if (cheapest_attacker == KING && (attackers & pieces_for(next))) next = ~next;
             break;
         }
 
-        occupancy ^= from_square(lsb(our_attackers & position.get_pieces(cheapest_attacker, ~position.side)));
+        occupancy ^= from_square(lsb(our_attackers & position.get_pieces(cheapest_attacker, ~next)));
 
         if (cheapest_attacker == PAWN || cheapest_attacker == BISHOP || cheapest_attacker == QUEEN) {
             attackers |= get_bishop_attacks(target_square, occupancy) & diagonal_attackers;
@@ -102,11 +106,7 @@ Score get_static_exchange_evaluation(Position& position, Move move, Score thresh
     }
 
 
-    bool exchange_flag = position.side != original_side;
-
-    position.side = original_side;
-
-    return exchange_flag;
+    return next != position.side;
 
 
 }

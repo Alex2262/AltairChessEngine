@@ -4,9 +4,6 @@
 #include <array>
 #include "bitboard.h"
 
-constexpr size_t ROOK_TABLE_SIZE = 4096;
-constexpr size_t BISHOP_TABLE_SIZE = 512;
-
 static constexpr std::array<Bitboard, N_SQUARES> WHITE_PAWN_ATTACKS = {
         0x200, 0x500, 0xa00, 0x1400,
         0x2800, 0x5000, 0xa000, 0x4000,
@@ -231,8 +228,20 @@ static constexpr auto rook_relevant_blockers = generate_rook_relevant_blockers()
            generate_slow_sliding_attacks<WEST>(square, occupancy);
 }
 
-[[nodiscard]] constexpr std::array<std::array<Bitboard, BISHOP_TABLE_SIZE>, N_SQUARES> generate_bishop_attack_table() {
-    std::array<std::array<Bitboard, BISHOP_TABLE_SIZE>, N_SQUARES> bishop_attack_table{};
+// Each magic index uses exactly 64 - shift bits. Pack the per-square
+// rows back to back and share one table across all translation units.
+constexpr auto attack_offsets(const std::array<int32_t, N_SQUARES>& shifts) {
+    std::array<size_t, N_SQUARES + 1> offsets{};
+    for (size_t i = 0; i < N_SQUARES; ++i)
+        offsets[i + 1] = offsets[i] + (size_t{1} << (64 - shifts[i]));
+    return offsets;
+}
+
+inline constexpr auto bishop_offsets = attack_offsets(BISHOP_SHIFTS);
+inline constexpr auto rook_offsets = attack_offsets(ROOK_SHIFTS);
+
+[[nodiscard]] constexpr auto generate_bishop_attack_table() {
+    std::array<Bitboard, bishop_offsets[N_SQUARES]> bishop_attack_table{};
     Bitboard subset{}, index{};
 
     for (int square = a1; square < N_SQUARES; square++) {
@@ -243,15 +252,15 @@ static constexpr auto rook_relevant_blockers = generate_rook_relevant_blockers()
             index = subset;
             index = index * BISHOP_MAGICS[square];
             index = index >> BISHOP_SHIFTS[square];
-            bishop_attack_table[square][index] = generate_slow_bishop_attacks(static_cast<Square>(square), subset);
+            bishop_attack_table[bishop_offsets[square] + index] = generate_slow_bishop_attacks(static_cast<Square>(square), subset);
             subset = (subset - bishop_relevant_blockers[square]) & bishop_relevant_blockers[square];
         } while (subset);
     }
     return bishop_attack_table;
 }
 
-[[nodiscard]] constexpr std::array<std::array<Bitboard, ROOK_TABLE_SIZE>, N_SQUARES> generate_rook_attack_table() {
-    std::array<std::array<Bitboard, ROOK_TABLE_SIZE>, N_SQUARES> rook_attack_table{};
+[[nodiscard]] constexpr auto generate_rook_attack_table() {
+    std::array<Bitboard, rook_offsets[N_SQUARES]> rook_attack_table{};
     Bitboard subset{}, index{};
 
     for (int square = a1; square < N_SQUARES; square++) {
@@ -262,24 +271,24 @@ static constexpr auto rook_relevant_blockers = generate_rook_relevant_blockers()
             index = subset;
             index = index * ROOK_MAGICS[square];
             index = index >> ROOK_SHIFTS[square];
-            rook_attack_table[square][index] = generate_slow_rook_attacks(static_cast<Square>(square), subset);
+            rook_attack_table[rook_offsets[square] + index] = generate_slow_rook_attacks(static_cast<Square>(square), subset);
             subset = (subset - rook_relevant_blockers[square]) & rook_relevant_blockers[square];
         } while (subset);
     }
     return rook_attack_table;
 }
 
-static const auto bishop_attack_table = generate_bishop_attack_table();
-static const auto rook_attack_table = generate_rook_attack_table();
+inline const auto bishop_attack_table = generate_bishop_attack_table();
+inline const auto rook_attack_table = generate_rook_attack_table();
 
 constexpr Bitboard get_bishop_attacks(Square square, Bitboard occupancy) {
     size_t index = ((occupancy & bishop_relevant_blockers[square]) * BISHOP_MAGICS[square]) >> BISHOP_SHIFTS[square];
-    return bishop_attack_table[square][index];
+    return bishop_attack_table[bishop_offsets[square] + index];
 }
 
 constexpr Bitboard get_rook_attacks(Square square, Bitboard occupancy) {
     size_t index = ((occupancy & rook_relevant_blockers[square]) * ROOK_MAGICS[square]) >> ROOK_SHIFTS[square];
-    return rook_attack_table[square][index];
+    return rook_attack_table[rook_offsets[square] + index];
 }
 
 constexpr Bitboard get_queen_attacks(Square square, Bitboard occupancy) {

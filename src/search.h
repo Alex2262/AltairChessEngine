@@ -1,6 +1,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <vector>
 #include <unordered_set>
 #include "position.h"
@@ -23,8 +24,9 @@ struct TT_Entry {                     // 22 bytes --> 24 bytes
     Score evaluation = NO_EVALUATION; // 4 bytes
     Move  move       = NO_MOVE;       // 2 bytes
     Ply   depth      = 0;             // 2 bytes
-    short flag       = 0;             // 1 byte
-    bool  pv_node    = false;         // 1 byte
+    unsigned char flag = 0;
+    bool pv_node = false;
+    uint16_t generation = 0;
 };
 
 
@@ -120,9 +122,14 @@ public:
     Score correct_evaluation(Score evaluation);
 
     inline void reset_generators() {
+        // Lazy SMP copies the main thread's state into each helper. Rebind
+        // both pointers without reconstructing the move buffer at every ply.
+        // reset_negamax and reset_qsearch initialize each node's cursors.
         for (int ply = 0; ply < static_cast<int>(generators.size()); ply++) {
             Generator& generator = generators[ply];
-            generator = Generator(*this);
+            generator.thread_state = this;
+            generator.position = &position;
+            generator.scored_moves.clear();
             generator.search_ply = ply;
         }
     }
@@ -137,9 +144,10 @@ public:
     int num_threads = 1;
     std::vector<Thread_State> thread_states;
 
-    bool stopped = true;
+    std::atomic_bool stopped{true};
     bool use_nnue = true;
     bool print_thinking = true;
+    bool root_only() const { return !print_thinking && multi_pv == 1 && num_threads == 1; }
     bool datagen = false;
     bool show_wdl = false;
 
@@ -164,7 +172,19 @@ public:
     Move pv_table[MAX_AB_DEPTH + 1][MAX_AB_DEPTH + 1]{};
     Ply pv_length[MAX_AB_DEPTH + 1] = {0};
 
+    uint16_t generation = 0;
     std::vector<TT_Entry> transposition_table;
+    inline const TT_Entry& visible_entry(const TT_Entry& slot) const {
+        static const TT_Entry empty{};
+        return slot.generation == generation ? slot : empty;
+    }
+    inline TT_Entry& writable_entry(TT_Entry& slot) {
+        if (slot.generation != generation) {
+            slot = {};
+            slot.generation = generation;
+        }
+        return slot;
+    }
 
     SearchResults search_results{};
 
@@ -203,6 +223,7 @@ Score aspiration_window(Engine& engine, Score previous_score, Ply& asp_depth, Mo
 Score multi_pv_search(Engine& engine, Score previous_score, Ply& asp_depth, Move& best_move, int thread_id);
 void iterative_search(Engine& engine, int thread_id);
 void lazy_smp_search(Engine& engine);
+void search_prepared(Engine& engine);
 void search(Engine& engine);
 
 void print_statistics(SearchResults& res);

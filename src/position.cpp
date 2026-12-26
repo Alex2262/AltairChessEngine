@@ -42,27 +42,15 @@ std::ostream& operator << (std::ostream& os, const Position& position) {
 
 
 void Position::clear_state_stack() {
-    for (auto& state : state_stack) {
+    // Search indexes by ply from the root. set_state saves undo data and
+    // make_move resets the NNUE changes before each move.
+    for (int ply = 0; ply < TOTAL_MAX_DEPTH; ++ply) {
+        State& state = state_stack[ply];
         state.in_check = -1;
         state.double_extensions = 0;
-
-        state.current_hash_key = 0ULL;
-        state.current_pawn_hash_key = 0ULL;
-        state.current_np_hash_key = 0ULL;
-        state.current_major_hash_key = 0ULL;
-        state.current_minor_hash_key = 0ULL;
-
-        state.threats = 0ULL;
         state.move = NO_INFORMATIVE_MOVE;
         state.static_eval = NO_EVALUATION;
-        state.current_ep_square = NO_SQUARE;
-        state.current_castle_ability_bits = 0;
-        state.current_fifty_move = 0;
         state.excluded_move = NO_MOVE;
-
-        state.activations.clear();
-        state.deactivations.clear();
-        state.king_bucket_update = {};
         state.NNUE_pushed = false;
     }
 }
@@ -77,6 +65,8 @@ void Position::set_state(State& state, Ply fifty_move) const {
     state.current_minor_hash_key = minor_hash_key;
     state.current_fifty_move = fifty_move;
     state.threats = threats;
+    state.saved_ours = our_pieces;
+    state.saved_theirs = opp_pieces;
 }
 
 uint32_t Position::get_non_pawn_material_count() const {
@@ -244,14 +234,16 @@ FenInfo Position::set_fen(const std::string& fen_string) {
             const Color castle_flag_color = isupper(c) ? WHITE : BLACK;
             const char castle_flag = static_cast<char>(tolower(static_cast<char>(c)));
 
-            if (castle_flag == 'k') {
-                starting_rook_pos[castle_flag_color][0] = msb(get_pieces(ROOK, castle_flag_color));
-                castle_ability_bits |= castle_flag_color == WHITE ? 1 : 4;
-            }
-
-            else if (castle_flag == 'q') {
-                starting_rook_pos[castle_flag_color][1] = lsb(get_pieces(ROOK, castle_flag_color));
-                castle_ability_bits |= castle_flag_color == WHITE ? 2 : 8;
+            if (castle_flag == 'k' || castle_flag == 'q') {
+                // X-FEN names the outermost rook on the home rank.
+                const auto home = get_pieces(ROOK, castle_flag_color) & (0xffULL << (56 * castle_flag_color));
+                if (!home) continue;
+                const bool left = castle_flag == 'q';
+                const Square rook = left ? lsb(home) : msb(home);
+                const Square king = get_king_pos(castle_flag_color);
+                if (rank_of(king) != rank_of(rook) || (left ? rook >= king : rook <= king)) continue;
+                starting_rook_pos[castle_flag_color][left] = rook;
+                castle_ability_bits |= (left ? 2 : 1) << (2 * castle_flag_color);
             }
 
             else {
@@ -318,6 +310,7 @@ std::string Position::get_fen(Ply fifty_move) const {
         }
     }
 
+    if (empty) fen += std::to_string(empty);
     fen += " ";
     fen += side == WHITE ? "w" : "b";
 
@@ -621,13 +614,16 @@ bool Position::make_move(Move move, State& state, Ply& fifty_move) {
 
     // -- Make the actual pseudo-legal move --
     if (move_type == MOVE_TYPE_NORMAL) {
+        const Hash delta = selected_origin_hash ^ selected_target_hash;
         place_piece(selected, target_square);
+        remove_piece(selected, origin_square);
         state.activations.push_back({selected, target_square});
-        hash_key ^= selected_target_hash;
-        if (selected_type == PAWN) pawn_hash_key ^= selected_target_hash;
-        else np_hash_key ^= selected_target_hash;
-        if (is_major(selected)) major_hash_key ^= selected_target_hash;
-        else if (is_minor(selected)) minor_hash_key ^= selected_target_hash;
+        state.deactivations.push_back({selected, origin_square});
+        hash_key ^= delta;
+        if (selected_type == PAWN) pawn_hash_key ^= delta;
+        else np_hash_key ^= delta;
+        if (is_major(selected)) major_hash_key ^= delta;
+        else if (is_minor(selected)) minor_hash_key ^= delta;
     }
 
     else if (move_type == MOVE_TYPE_EP) {
@@ -699,7 +695,7 @@ bool Position::make_move(Move move, State& state, Ply& fifty_move) {
 
     // Remove the piece from the source square except for some FRC edge cases
     // (If the king goes to the same location then no need to change anything)
-    if (target_square != origin_square) {
+    if (move_type != MOVE_TYPE_NORMAL && target_square != origin_square) {
         remove_piece(selected, origin_square);
 
         state.deactivations.push_back({selected, origin_square});
@@ -719,8 +715,13 @@ bool Position::make_move(Move move, State& state, Ply& fifty_move) {
     if (!legal) return false;
 
     // Update information for getting attacked squares
-    our_pieces = get_our_pieces();
-    opp_pieces = get_opp_pieces();
+    if (move_type == MOVE_TYPE_NORMAL) {
+        our_pieces ^= from_square(origin_square) | from_square(target_square);
+        opp_pieces &= ~from_square(target_square);
+    } else {
+        our_pieces = get_our_pieces();
+        opp_pieces = get_opp_pieces();
+    }
     all_pieces = get_all_pieces();
     empty_squares = get_empty_squares();
 
@@ -877,15 +878,34 @@ void Position::undo_move(Move move, State& state, Ply& fifty_move) {
 
     place_piece(selected, origin_square);
 
-    our_pieces = get_our_pieces();
-    opp_pieces = get_opp_pieces();
+    our_pieces = state.saved_ours;
+    opp_pieces = state.saved_theirs;
     all_pieces = get_all_pieces();
     empty_squares = get_empty_squares();
 }
 
 
-void Position::update_nnue(State& state) {
+void Position::update_nnue(State& state, bool defer) {
     state.NNUE_pushed = true;
+    // Legal normal moves, promotions and EP have exactly one added
+    // and one or two removed features. Other shapes use the original path.
+    const auto removed = state.deactivations.size();
+    if (!state.king_bucket_update.update_necessary && state.activations.size() == 1
+        && (removed == 1 || removed == 2)) {
+        auto& a = nnue_state.accumulator_stack.emplace_back();
+        a.king_buckets = (&a)[-1].king_buckets;
+        nnue_state.current_accumulator = &a;
+        const auto index = [&](const NNUpdate& u) {
+            return nnue_state.get_feature_indices(u.piece, u.square);
+        };
+        a.delta[0] = index(state.activations[0]);
+        a.delta[1] = index(state.deactivations[0]);
+        if (removed == 2) a.delta[2] = index(state.deactivations[1]);
+        a.pending = unsigned(removed);
+        if (!defer) nnue_state.materialize();
+        return;
+    }
+    nnue_state.materialize();
     nnue_state.push();
 
     const Color bucket_side = state.king_bucket_update.side;

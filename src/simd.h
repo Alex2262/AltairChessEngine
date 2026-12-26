@@ -97,7 +97,7 @@ namespace SIMD {
 
     auto inline vec_int32_zero() {
 
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) && defined(__AVX512BW__)
         return _mm512_setzero_si512();
 #elif defined(__AVX2__)
         return _mm256_setzero_si256();
@@ -110,7 +110,7 @@ namespace SIMD {
 
     auto inline vec_int32_add(auto vec1, auto vec2) {
 
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) && defined(__AVX512BW__)
         return _mm512_add_epi32(vec1, vec2);
 #elif defined(__AVX2__)
         return _mm256_add_epi32(vec1, vec2);
@@ -140,7 +140,7 @@ namespace SIMD {
 
     auto inline vec_int32_hadd(auto vec) {
 
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) && defined(__AVX512BW__)
         // AVX512 horizontal add reduction
         return _mm512_reduce_add_epi32(vec);
 #elif defined(__AVX2__)
