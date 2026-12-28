@@ -1296,7 +1296,10 @@ Score aspiration_window(Engine& engine, Score previous_score, Ply& asp_depth, Mo
             asp_depth--;
             asp_depth = std::max<Ply>(6, asp_depth);
 
-            if (depth >= 18 && thread_id == 0) print_thinking(engine, Lower_Node, return_eval, 0, thread_id);
+            // A fail-low doesn't replace the selected move. Don't publish a
+            // different PV that could still be visible if the retry is stopped.
+            if (thread_id == 0 && depth >= 18 && engine.pv_table[0][0] == best_move)
+                print_thinking(engine, Upper_Node, return_eval, 0, thread_id);
         }
 
         // The aspiration window search has failed high.
@@ -1310,9 +1313,14 @@ Score aspiration_window(Engine& engine, Score previous_score, Ply& asp_depth, Mo
             asp_depth--;
             asp_depth = std::max<Ply>(6, asp_depth);
 
-            if (thread_id == 0) best_move = engine.pv_table[0][0];  // Safe to update the best move on fail highs.
-
-            if (depth >= 18 && thread_id == 0) print_thinking(engine, Upper_Node, return_eval, 0, thread_id);
+            if (thread_id == 0) {
+                // A fail-high can change bestmove even if the retry never
+                // finishes. Report the new PV before the retry overwrites it.
+                const Move candidate = engine.pv_table[0][0];
+                if (depth >= 18 || candidate != best_move)
+                    print_thinking(engine, Lower_Node, return_eval, 0, thread_id);
+                best_move = candidate;
+            }
         }
 
         // We have achieved an exact node where the score was between alpha and beta.
