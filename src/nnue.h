@@ -13,8 +13,12 @@
 class Position;
 
 inline constexpr size_t INPUT_SIZE = 768;
-#ifdef ALTAIR_DUAL_WIDTH
+#if defined(ALTAIR_DUAL_WIDTH) || defined(ALTAIR_QUAD_WIDTH)
+#ifdef ALTAIR_QUAD_WIDTH
+inline constexpr size_t LAYER1_SIZE = 2 * ALTAIR_QUAD_WIDTH;
+#else
 inline constexpr size_t LAYER1_SIZE = ALTAIR_DUAL_WIDTH;
+#endif
 inline constexpr size_t KING_INPUT_BUCKETS = 1;
 inline constexpr size_t MATERIAL_OUTPUT_BUCKETS = 1;
 #else
@@ -24,6 +28,15 @@ inline constexpr size_t KING_INPUT_BUCKETS = 5;
 inline constexpr size_t MATERIAL_OUTPUT_BUCKETS = 8;
 #endif
 inline constexpr int    MATERIAL_OUTPUT_BUCKET_DIVISOR = 32 / MATERIAL_OUTPUT_BUCKETS;
+
+// One feature table. Each perspective stores its ordinary and, for Quad,
+// file-reflected sums contiguously so both use the existing readout kernels.
+#ifdef ALTAIR_QUAD_WIDTH
+inline constexpr size_t FEATURE_WIDTH = ALTAIR_QUAD_WIDTH;
+#else
+inline constexpr size_t FEATURE_WIDTH = LAYER1_SIZE;
+#endif
+inline constexpr size_t FILE_VIEWS = LAYER1_SIZE / FEATURE_WIDTH;
 
 inline constexpr int16_t CRELU_MIN = 0;
 
@@ -38,7 +51,7 @@ inline const auto CRELU_MIN_VEC = SIMD::get_int16_vec(CRELU_MIN);
 inline const auto QA_VEC        = SIMD::get_int16_vec(QA);
 
 inline constexpr int KING_BUCKET_MAP[64] = {
-#ifndef ALTAIR_DUAL_WIDTH
+#if !defined(ALTAIR_DUAL_WIDTH) && !defined(ALTAIR_QUAD_WIDTH)
         0, 0, 0, 1, 1, 2, 2, 2,
         0, 0, 1, 1, 1, 1, 2, 2,
         0, 3, 3, 3, 4, 4, 4, 2,
@@ -51,13 +64,24 @@ inline constexpr int KING_BUCKET_MAP[64] = {
 };
 
 struct alignas(64) NNUE_Params {
-    std::array<int16_t, KING_INPUT_BUCKETS * INPUT_SIZE * LAYER1_SIZE> feature_weights;
-    std::array<int16_t, LAYER1_SIZE> feature_bias;
+    std::array<int16_t, KING_INPUT_BUCKETS * INPUT_SIZE * FEATURE_WIDTH> feature_weights;
+    std::array<int16_t, FEATURE_WIDTH> feature_bias;
     std::array<int16_t, LAYER1_SIZE * 2 * MATERIAL_OUTPUT_BUCKETS> output_weights;
     std::array<int16_t, MATERIAL_OUTPUT_BUCKETS> output_bias;
 };
 
 extern const NNUE_Params nnue_parameters;
+
+// The low three bits of a row index encode the file. Reflect before
+// multiplying by the stride, including for widths that are not powers of two.
+inline const int16_t* feature_row(size_t index, size_t view) {
+    return nnue_parameters.feature_weights.data() + (index ^ (7 * view)) * FEATURE_WIDTH;
+}
+
+inline void init_features(std::array<int16_t, LAYER1_SIZE>& dst) {
+    for (size_t view = 0; view < FILE_VIEWS; ++view)
+        std::copy_n(nnue_parameters.feature_bias.data(), FEATURE_WIDTH, dst.data() + view * FEATURE_WIDTH);
+}
 
 template <size_t hidden_size>
 struct alignas(64) Accumulator {
@@ -74,15 +98,9 @@ struct alignas(64) Accumulator {
     alignas(64) std::array<int16_t, hidden_size> white;
     std::array<int16_t, hidden_size> black;
 
-    inline void init(std::span<const int16_t, hidden_size> bias) {
-        std::memcpy(white.data(), bias.data(), bias.size_bytes());
-        std::memcpy(black.data(), bias.data(), bias.size_bytes());
-    }
-
-    inline void init_side(std::span<const int16_t, hidden_size> bias, Color color) {
-        std::memcpy(color == WHITE ? white.data() : black.data(),
-                    bias.data(),
-                    bias.size_bytes());
+    inline void init() {
+        init_features(white);
+        init_features(black);
     }
 };
 
@@ -108,7 +126,7 @@ public:
     template <bool Capture>
     static inline void update_vec(int16_t* __restrict dst, const int16_t* __restrict src,
                                   const int16_t* add, const int16_t* sub, const int16_t* victim) {
-        for (size_t i = 0; i < LAYER1_SIZE; ++i) {
+        for (size_t i = 0; i < FEATURE_WIDTH; ++i) {
             int v = src[i] + add[i] - sub[i];
             if constexpr (Capture) v -= victim[i];
             dst[i] = static_cast<int16_t>(v);
@@ -117,14 +135,16 @@ public:
 
     template <bool Capture>
     static inline void realize(Accumulator<LAYER1_SIZE>* acc) {
-        const auto w = nnue_parameters.feature_weights.data();
         const auto& [d, s, v] = acc->delta;
-        update_vec<Capture>(acc->white.data(), acc[-1].white.data(),
-                            w+d.first*LAYER1_SIZE, w+s.first*LAYER1_SIZE,
-                            Capture ? w+v.first*LAYER1_SIZE : nullptr);
-        update_vec<Capture>(acc->black.data(), acc[-1].black.data(),
-                            w+d.second*LAYER1_SIZE, w+s.second*LAYER1_SIZE,
-                            Capture ? w+v.second*LAYER1_SIZE : nullptr);
+        for (size_t view = 0; view < FILE_VIEWS; ++view) {
+            const size_t off = view * FEATURE_WIDTH;
+            update_vec<Capture>(acc->white.data()+off, acc[-1].white.data()+off,
+                                feature_row(d.first,view), feature_row(s.first,view),
+                                Capture ? feature_row(v.first,view) : nullptr);
+            update_vec<Capture>(acc->black.data()+off, acc[-1].black.data()+off,
+                                feature_row(d.second,view), feature_row(s.second,view),
+                                Capture ? feature_row(v.second,view) : nullptr);
+        }
         acc->pending = 0;
     }
 
@@ -171,15 +191,8 @@ public:
     inline void update_feature(Piece piece, Square square) {
         const auto [white_idx, black_idx] = get_feature_indices(piece, square);
 
-        if constexpr (Activate) {
-            activate_all(current_accumulator->white, white_idx * LAYER1_SIZE);
-            activate_all(current_accumulator->black, black_idx * LAYER1_SIZE);
-        }
-
-        else {
-            deactivate_all(current_accumulator->white, white_idx * LAYER1_SIZE);
-            deactivate_all(current_accumulator->black, black_idx * LAYER1_SIZE);
-        }
+        change_row<Activate>(current_accumulator->white, white_idx);
+        change_row<Activate>(current_accumulator->black, black_idx);
     }
 
     template <bool Activate>
@@ -189,22 +202,18 @@ public:
         auto& accumulator = color == WHITE ? current_accumulator->white : current_accumulator->black;
         const auto index = color == WHITE ? white_idx : black_idx;
 
-        if constexpr (Activate) {
-            activate_all(accumulator, index * LAYER1_SIZE);
-        }
-
-        else {
-            deactivate_all(accumulator, index * LAYER1_SIZE);
-        }
+        change_row<Activate>(accumulator, index);
     }
 
-    static inline void activate_all(std::array<int16_t, LAYER1_SIZE>& input, size_t offset) {
-        for (size_t i = 0; i < LAYER1_SIZE; ++i) input[i] +=
-                nnue_parameters.feature_weights[offset + i];
-    }
-
-    static inline void deactivate_all(std::array<int16_t, LAYER1_SIZE>& input, size_t offset) {
-        for (size_t i = 0; i < LAYER1_SIZE; ++i) input[i] -=
-                nnue_parameters.feature_weights[offset + i];
+    template <bool Activate>
+    static inline void change_row(std::array<int16_t, LAYER1_SIZE>& input, size_t index) {
+        for (size_t view = 0; view < FILE_VIEWS; ++view) {
+            auto* dst = input.data() + view * FEATURE_WIDTH;
+            const auto* row = feature_row(index, view);
+            for (size_t i = 0; i < FEATURE_WIDTH; ++i) {
+                if constexpr (Activate) dst[i] += row[i];
+                else dst[i] -= row[i];
+            }
+        }
     }
 };

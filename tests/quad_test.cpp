@@ -1,0 +1,151 @@
+// Run via tests/quad_test.py. Read the compact upload independently of the engine.
+#include "position.h"
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr size_t width = LAYER1_SIZE / 2;
+static_assert(MATERIAL_OUTPUT_BUCKETS == 1 && KING_INPUT_BUCKETS == 1);
+#ifdef ALTAIR_QUAD_WIDTH
+static_assert(width == ALTAIR_QUAD_WIDTH && FILE_VIEWS == 2);
+static_assert(sizeof(NNUE_Params::feature_weights) == 768 * width * sizeof(int16_t));
+#else
+static_assert(LAYER1_SIZE == ALTAIR_DUAL_WIDTH && FILE_VIEWS == 1);
+static_assert(sizeof(NNUE_Params::feature_weights) == 1536 * width * sizeof(int16_t));
+#endif
+
+void check(bool ok, const std::string& message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+class Reference {
+    std::vector<int16_t> raw;
+
+public:
+    int positions = 0;
+
+    explicit Reference(const char* path) : raw(773 * width + 1) {
+        std::ifstream file(path, std::ios::binary);
+        file.read(reinterpret_cast<char*>(raw.data()), raw.size() * sizeof(int16_t));
+        check(file && file.peek() == EOF, "incorrect compact weight file");
+    }
+
+    void verify(Position& p) {
+        auto& net = p.nnue_state;
+        const auto first = net.evaluate(p, p.side);
+        const auto& acc = *net.current_accumulator;
+        check(!acc.pending, "unrealized move after evaluation");
+
+        int64_t total[2] = {};
+        for (int color = 0; color < 2; ++color) {
+            for (int mirror = 0; mirror < 2; ++mirror) {
+                std::array<int32_t, width> sums;
+                std::copy_n(raw.data() + 768 * width, width, sums.data());
+                for (int sq = 0; sq < 64; ++sq) {
+                    if (p.board[sq] == EMPTY) continue;
+                    const int piece = (p.board[sq] + 6 * color) % 12;
+                    const int rank = color ? 7 - sq / 8 : sq / 8;
+                    const int file = mirror ? 7 - sq % 8 : sq % 8;
+                    const auto offset = (piece * 64 + rank * 8 + file) * width;
+                    for (size_t i = 0; i < width; ++i) sums[i] += raw[offset + i];
+                }
+                const auto& lanes = color ? acc.black : acc.white;
+                for (size_t i = 0; i < width; ++i) {
+                    if (lanes[mirror * width + i] != sums[i])
+                        throw std::runtime_error("incorrect accumulator at visit " + std::to_string(positions));
+                    const int64_t x = std::clamp(sums[i], 0, 255);
+                    for (int turn = 0; turn < 2; ++turn) {
+                        // Compact file order is mover, opponent, mirrored mover, mirrored opponent.
+                        const int head = 2 * mirror + (turn != color);
+                        total[turn] += x * x * raw[(769 + head) * width + i];
+                    }
+                }
+            }
+        }
+
+        for (int turn = 0; turn < 2; ++turn) {
+            const auto score = (total[turn] / 255 + raw.back()) * 400 / (255 * 64);
+            if (net.evaluate(p, Color(turn)) != score || (p.side == turn && first != score))
+                throw std::runtime_error("incorrect score at visit " + std::to_string(positions));
+        }
+        ++positions;
+    }
+};
+
+void exercise(Reference& ref) {
+    auto position = std::make_unique<Position>();
+    auto& p = *position;
+    auto test = [&](std::string fen, std::string moves, bool frc = false) {
+        // Eager, deferred at each ply, and multiple pending deltas before a read.
+        for (int mode = 0; mode < 3; ++mode) {
+            p.fischer_random_chess = frc;
+            auto clock = p.set_fen(fen).fifty_move_counter;
+            const auto hash = p.hash_key;
+            ref.verify(p);
+
+            std::istringstream sequence(moves);
+            std::vector<Move> played;
+            for (std::string text; sequence >> text;) {
+                auto& state = p.state_stack[played.size()];
+                p.set_state(state, clock);
+                if (text == "0000") {
+                    p.make_null_move(state, clock);
+                    played.push_back(NO_MOVE);
+                } else {
+                    Move move(p, text);
+                    check(move.get_uci(p) == text && p.is_pseudo_legal(move) && p.make_move(move, state, clock),
+                          "bad move " + text + " in " + fen);
+                    p.update_nnue(state, mode != 0);
+                    played.push_back(move);
+                }
+                if (mode != 2) ref.verify(p);
+            }
+            ref.verify(p);
+            while (!played.empty()) {
+                const auto move = played.back();
+                played.pop_back();
+                auto& state = p.state_stack[played.size()];
+                if (move == NO_MOVE) p.undo_null_move(state, clock);
+                else p.undo_move(move, state, clock);
+                ref.verify(p);
+            }
+            check(p.hash_key == hash && p.nnue_state.accumulator_stack.size() == 1, "failed undo");
+        }
+    };
+
+    test(std::string(START_FEN), "e2e4 a7a6 e4e5 f7f5 e5f6");
+    test(std::string(START_FEN), "e2e4 c7c5 e4e5 d7d5 e5d6 d8d6");
+    test(std::string(START_FEN), "g1f3 g8f6 g2g3 g7g6 f1g2 f8g7 e1g1 e8g8");
+    test(std::string(START_FEN), "e2e4 0000 g1f3 0000 d2d4");
+    test("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", "e1c1 e8g8");
+    test("4k3/8/8/8/8/8/8/5KR1 w G - 0 1", "f1g1", true);
+    test("2rk4/8/8/8/8/8/8/4K3 b c - 0 1", "d8c8", true);
+    test("4k3/8/8/8/8/8/8/6KR w H - 0 1", "g1h1", true);
+    test("4k3/8/8/8/8/8/8/4KR2 w F - 0 1", "e1f1", true);
+    for (char promote : std::string("qrbn")) {
+        test("4k3/P7/8/8/8/8/8/4K3 w - - 0 1", std::string("a7a8") + promote);
+        test("1r2k3/P7/8/8/8/8/8/4K3 w - - 0 1", std::string("a7b8") + promote);
+        test("4k3/8/8/8/8/8/7p/4K1R1 b - - 0 1", std::string("h2g1") + promote);
+    }
+}
+} // namespace
+
+int main(int argc, char** argv) try {
+    check(argc == 2, "expected compact weight path");
+    Reference ref(argv[1]);
+    exercise(ref);
+    check(ref.positions == 336, "missing checks");
+    std::cout << ref.positions << " positions passed, both movers and all " << 4 * width << " lanes.\n";
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}

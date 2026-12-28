@@ -17,6 +17,6 @@ Altair uses one evaluator, specialized when compiled. These headerless files con
 
 - Bundled Ceres layout uses width 1024, five king input buckets and eight output buckets. Both 7,899,152-byte payloads and 7,899,200-byte padded files are accepted.
 - Dual uses a 768 × W feature matrix, W biases, mover and opponent output rows, then one output bias. W is a multiple of 16 through 1024.
-- A horizontal Quad through width 512 stores four output rows in mover, opponent, reflected mover, reflected opponent order. The build expands it into the same Dual layout at twice the width. An already expanded Dual file works directly.
+- A horizontal Quad through width 512 stores four output rows in mover, opponent, reflected mover, reflected opponent order. The engine keeps one feature table and updates both file orientations for both players. An already expanded Dual file works directly through the Dual kernels.
 
 Use a separate branch for other feature mappings, readouts or quantization. The [standalone generator](SELFPLAY.md) also accepts EVALFILE.

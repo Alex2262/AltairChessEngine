@@ -9,16 +9,6 @@ import sys
 CERES_BYTES = 2 * (3857 * 1024 + 8)
 
 
-def expand_quad(data, width):
-    # Pair the usual perspective with its file-reflected view in every row.
-    stride = 2 * width
-    rows = [data[i:i + stride] for i in range(0, len(data) - 2, stride)]
-    features = b''.join(rows[i] + rows[i ^ 7] for i in range(768))
-    # Compact order is mover, opponent, mirrored mover, mirrored opponent.
-    heads = b''.join(rows[769 + i] for i in (0, 2, 1, 3))
-    return features + rows[768] * 2 + heads + data[-2:]
-
-
 def prepare(data):
     if sys.byteorder != 'little':
         raise ValueError('Altair networks require a little-endian host')
@@ -30,9 +20,6 @@ def prepare(data):
         if remainder or width % 16 or not 16 <= width <= maximum:
             continue
         name = layout + str(width)
-        if layout == 'Quad':
-            data = expand_quad(data, width)
-            width *= 2
         words = memoryview(data).cast('h')
         heads = words[769 * width:-1]
         # Keep SIMD products and the scaled score within the engine's ranges.
@@ -62,7 +49,8 @@ def main():
     defines = [f'#define ALTAIR_EVALFILE "{network.as_posix()}"',
                f'#define ALTAIR_NETWORK_ID "{name} {digest}"']
     if width:
-        defines.append(f'#define ALTAIR_DUAL_WIDTH {width}')
+        kind = 'QUAD' if name.startswith('Quad') else 'DUAL'
+        defines.append(f'#define ALTAIR_{kind}_WIDTH {width}')
     (folder / 'network.h').write_text('\n'.join(defines) + '\n', encoding='ascii')
 
 

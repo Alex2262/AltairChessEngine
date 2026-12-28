@@ -26,6 +26,12 @@ const NNUE_Params nnue_parameters = [] {
     constexpr size_t bytes = offsetof(NNUE_Params, output_bias) + sizeof(p.output_bias);
     if (gnnueSize != bytes && gnnueSize != sizeof(p)) std::abort();
     std::memcpy(&p, gnnueData, bytes);
+    if constexpr (FILE_VIEWS == 2) {
+        // Compact head order [us, them, mirrored us, mirrored them] becomes
+        // [us, mirrored us, them, mirrored them]. The table stays compact.
+        auto* w = p.output_weights.data();
+        std::swap_ranges(w + FEATURE_WIDTH, w + 2 * FEATURE_WIDTH, w + 2 * FEATURE_WIDTH);
+    }
     if constexpr (MATERIAL_OUTPUT_BUCKETS > 1) {
         const auto heads = p.output_weights;
         for (size_t i = 0; i < 2 * LAYER1_SIZE; ++i)
@@ -84,7 +90,7 @@ void NNUE_State::pop() {
 void NNUE_State::reset_side(const Position& position, Color color) {
     auto& row = refresh[color][current_accumulator->king_buckets[color]];
     if (!row.ready) {
-        row.values = nnue_parameters.feature_bias;
+        init_features(row.values);
         row.ready = true;
     }
     for (int p=0; p<12; ++p) {
@@ -94,10 +100,10 @@ void NNUE_State::reset_side(const Position& position, Color color) {
         auto add = needed & ~prior, rem = prior & ~needed;
         const auto index = [&](Square sq) {
             auto [w, b] = get_feature_indices(Piece(p),sq);
-            return (color == WHITE ? w : b) * LAYER1_SIZE;
+            return color == WHITE ? w : b;
         };
-        while (add) activate_all(row.values,index(poplsb(add)));
-        while (rem) deactivate_all(row.values,index(poplsb(rem)));
+        while (add) change_row<true>(row.values,index(poplsb(add)));
+        while (rem) change_row<false>(row.values,index(poplsb(rem)));
     }
     auto& dst=color==WHITE?current_accumulator->white:current_accumulator->black;
     dst=row.values;
@@ -109,7 +115,7 @@ void NNUE_State::reset_side(const Position& position, Color color) {
 #ifdef __ARM_NEON
 namespace {
 template <bool Capture>
-inline int32_t coupled_side(int16_t* __restrict dst, const int16_t* parent,
+inline auto coupled_side(int16_t* __restrict dst, const int16_t* parent,
                              const int16_t* add, const int16_t* sub, const int16_t* victim,
                              const int16_t* weight) {
 
@@ -118,8 +124,12 @@ inline int32_t coupled_side(int16_t* __restrict dst, const int16_t* parent,
         using namespace SIMD;
         const auto* w=compact.data.data() + (weight-nnue_parameters.output_weights.data());
         int32x4_t lo = vdupq_n_s32(0), hi = lo;
+#if defined(__clang__) && defined(ALTAIR_QUAD_WIDTH) && ALTAIR_QUAD_WIDTH == 64
+        #pragma clang loop unroll(full)
+#else
         #pragma clang loop unroll_count(2)
-        for(size_t i=0;i<LAYER1_SIZE;i+=16) {
+#endif
+        for(size_t i=0;i<FEATURE_WIDTH;i+=16) {
             auto x = vsubq_s16(vaddq_s16(vld1q_s16(parent+i), vld1q_s16(add+i)), vld1q_s16(sub+i));
             auto y = vsubq_s16(vaddq_s16(vld1q_s16(parent+i+8), vld1q_s16(add+i+8)), vld1q_s16(sub+i+8));
             if constexpr (Capture) {
@@ -135,16 +145,16 @@ inline int32_t coupled_side(int16_t* __restrict dst, const int16_t* parent,
             lo = vusdotq_s32(lo, vuzp1q_u8(p,q), weight8);
             hi = vusdotq_s32(hi, vuzp2q_u8(p,q), weight8);
         }
-        return vaddvq_s32(vaddq_s32(lo,vshlq_n_s32(hi,8)));
+        return vaddq_s32(lo,vshlq_n_s32(hi,8));
     }
 #endif
     using namespace SIMD;
     int32x4_t a = vdupq_n_s32(0), b = a, c = a, d = a;
     const auto zero = vdupq_n_s16(0);
     const auto cap = vdupq_n_s16(QA);
-    static_assert(LAYER1_SIZE % 16 == 0);
+    static_assert(FEATURE_WIDTH % 16 == 0);
     #pragma clang loop unroll_count(2)
-    for (size_t i=0; i<LAYER1_SIZE; i+=16) {
+    for (size_t i=0; i<FEATURE_WIDTH; i+=16) {
         auto x = vsubq_s16(vaddq_s16(vld1q_s16(parent+i), vld1q_s16(add+i)), vld1q_s16(sub+i));
         auto y = vsubq_s16(vaddq_s16(vld1q_s16(parent+i+8), vld1q_s16(add+i+8)), vld1q_s16(sub+i+8));
         if constexpr (Capture) {
@@ -162,30 +172,40 @@ inline int32_t coupled_side(int16_t* __restrict dst, const int16_t* parent,
         c = vmlal_s16(c,vget_low_s16(y),vget_low_s16(yw));
         d = vmlal_high_s16(d,y,yw);
     }
-    return vaddvq_s32(vaddq_s32(vaddq_s32(a,b),vaddq_s32(c,d)));
+    return vaddq_s32(vaddq_s32(a,b),vaddq_s32(c,d));
 }
 
 template<bool Capture>
 inline int32_t coupled_update(Accumulator<LAYER1_SIZE>* a, int output_bucket, Color color) {
-    const auto w = nnue_parameters.feature_weights.data();
+    using namespace SIMD;
     const auto& [d, s, v] = a->delta;
     const int16_t* head = nnue_parameters.output_weights.data() + output_bucket*2*LAYER1_SIZE;
-    const int32_t x = coupled_side<Capture>(a->white.data(), a[-1].white.data(),
-                     w+d.first*LAYER1_SIZE,w+s.first*LAYER1_SIZE,
-                     Capture ? w+v.first*LAYER1_SIZE : nullptr,
-                     head + color*LAYER1_SIZE);
-    const int32_t y = coupled_side<Capture>(a->black.data(), a[-1].black.data(),
-                     w+d.second*LAYER1_SIZE,w+s.second*LAYER1_SIZE,
-                     Capture ? w+v.second*LAYER1_SIZE : nullptr,
-                     head + (~color)*LAYER1_SIZE);
+    // Accumulate all views in SIMD and reduce horizontally once per score.
+    auto sum = vdupq_n_s32(0);
+#if defined(__clang__) && defined(ALTAIR_QUAD_WIDTH) && ALTAIR_QUAD_WIDTH == 64
+    #pragma clang loop unroll(full)
+#endif
+    for (size_t view = 0; view < FILE_VIEWS; ++view) {
+        const size_t off = view * FEATURE_WIDTH;
+        const auto x = coupled_side<Capture>(a->white.data()+off, a[-1].white.data()+off,
+                    feature_row(d.first,view), feature_row(s.first,view),
+                    Capture ? feature_row(v.first,view) : nullptr,
+                    head + color*LAYER1_SIZE + off);
+        const auto y = coupled_side<Capture>(a->black.data()+off, a[-1].black.data()+off,
+                    feature_row(d.second,view), feature_row(s.second,view),
+                    Capture ? feature_row(v.second,view) : nullptr,
+                    head + (~color)*LAYER1_SIZE + off);
+        sum = vaddq_s32(sum, vaddq_s32(x,y));
+    }
     a->pending = 0;
-    return static_cast<int32_t>(uint32_t(x)+uint32_t(y))/QA;
+    return vaddvq_s32(sum)/QA;
 }
 }
 #endif
 Score NNUE_State::evaluate(const Position& position, Color color) const {
 
-    const int output_bucket = (popcount(position.all_pieces) - 2) / MATERIAL_OUTPUT_BUCKET_DIVISOR;
+    const int output_bucket = MATERIAL_OUTPUT_BUCKETS == 1 ? 0 :
+        (popcount(position.all_pieces) - 2) / MATERIAL_OUTPUT_BUCKET_DIVISOR;
 #ifdef __ARM_NEON
     auto a = current_accumulator;
     if (a->pending && !a[-1].pending) {
@@ -315,7 +335,7 @@ void NNUE_State::reset_nnue(const Position& position) {
     for (auto& side:refresh) for(auto& r:side) { r.ready=false; std::fill_n(r.old,12,0); }
     current_accumulator = &accumulator_stack.emplace_back();
 
-    current_accumulator->init(nnue_parameters.feature_bias);
+    current_accumulator->init();
 
     current_accumulator->king_buckets[WHITE] = KING_BUCKET_MAP[position.get_king_pos(WHITE)];
     current_accumulator->king_buckets[BLACK] = KING_BUCKET_MAP[position.get_king_pos(BLACK) ^ 56];
