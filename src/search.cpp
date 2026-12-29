@@ -13,6 +13,9 @@
 #include "see.h"
 #include "wdl.h"
 #include "search_parameters.h"
+#ifdef SF_STUDY
+#include "sf_adapter.h"
+#endif
 
 
 // Initialize a table for Late Move Reductions, and the base reductions to be applied
@@ -54,6 +57,10 @@ void Engine::clear_tt() {
 // Resets the Engine object for a new search
 void Engine::reset() {
     stopped = true;
+#ifdef SF_STUDY
+    study_calls = study_checks = 0;
+    search_results.score = SCORE_NONE;
+#endif
     std::memset(node_table, 0, sizeof(node_table));
 
     for (Thread_State& thread_state : thread_states) {
@@ -323,8 +330,30 @@ bool Engine::check_nodes() {
 Score Engine::evaluate(int thread_id) {
     const Position& position = thread_states[thread_id].position;
 
+#ifdef SF_STUDY
+    // Count fresh static calls only. Altair's qsearch can stand pat in check,
+    // outside the normal Stockfish wrapper contract. Track this separately.
+    const bool checked = position.is_attacked(position.get_king_pos(position.side), position.side);
+    ++study_calls;
+    study_checks += checked;
+    if (study_stockfish) {
+        const auto result = sf_evaluate(position, thread_states[thread_id].fifty_move, checked);
+        return result.score * study_scale / 1000;
+    }
+#endif
     if (use_nnue) return position.nnue_state.evaluate(position, position.side);
     return evaluate_classic(position);
+}
+
+static inline void update_search_nnue(Engine& engine, Position& position, State& state) {
+#ifdef SF_STUDY
+    // A fresh Stockfish evaluation never consumes Ceres' incremental stack.
+    // make_move clears NNUE_pushed, so undo_move will skip the pop as well.
+    if (engine.study_stockfish) return;
+#else
+    (void)engine;
+#endif
+    position.update_nnue(state, true);
 }
 
 
@@ -511,7 +540,7 @@ Score qsearch(Engine& engine, Score alpha, Score beta, Ply depth, int thread_id)
         legal_moves++;
 #endif
 
-        position.update_nnue(position.state_stack[thread_state.search_ply], true);
+        update_search_nnue(engine, position, position.state_stack[thread_state.search_ply]);
 
         thread_state.node_count++;
         thread_state.search_ply++;
@@ -977,7 +1006,7 @@ Score negamax(Engine& engine, Score alpha, Score beta, Ply depth, bool do_null, 
         Ply new_depth = depth + extension - 1;
 
         // Prepare for recursive searching
-        position.update_nnue(position.state_stack[thread_state.search_ply], true);
+        update_search_nnue(engine, position, position.state_stack[thread_state.search_ply]);
 
         const bool move_gives_check = position.is_attacked(position.get_king_pos(position.side), position.side);
         const bool is_killer_move   = informative_move == thread_state.killer_moves[0][thread_state.search_ply] ||
@@ -1473,6 +1502,14 @@ void iterative_search(Engine& engine, int thread_id) {
         // An immediate stop may arrive before depth one has produced a move.
         if (best_move == NO_MOVE && !engine.root_moves.empty())
             best_move = Move(*engine.root_moves.begin());
+#ifdef SF_STUDY
+        // Final counts include any interrupted iteration. The score is from
+        // the last completed iteration, before UCI normalization and WDL.
+        std::cout << "info string sfchecks " << engine.study_checks << '\n'
+                  << "info string sfstats nodes " << total_nodes
+                  << " calls " << engine.study_calls
+                  << " raw " << engine.search_results.score << '\n';
+#endif
         std::cout << "bestmove " << (best_move == NO_MOVE ? "0000" : best_move.get_uci(position)) << std::endl;
     }
 

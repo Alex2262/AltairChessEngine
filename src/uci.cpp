@@ -12,6 +12,18 @@
 #include "bench.h"
 #include "see.h"
 #include "timeman.h"
+#ifdef SF_STUDY
+#include "sf_adapter.h"
+static constexpr int max_uci_threads = 1;
+#else
+static constexpr int max_uci_threads = 1024;
+#endif
+
+#ifdef SF_OB
+static constexpr std::string_view engine_suffix = " SF19 hybrid";
+#else
+static constexpr std::string_view engine_suffix = "";
+#endif
 
 void UCI::initialize_uci() const {
     engine->resize_tt(DEFAULT_TT_SIZE);
@@ -22,6 +34,10 @@ void UCI::initialize_uci() const {
 
     Position& position = engine->thread_states[0].position;
     position.set_fen(START_FEN.data());
+
+#ifdef SF_STUDY
+    if (engine->study_stockfish) sf_preload();
+#endif
 }
 
 
@@ -167,7 +183,7 @@ void UCI::parse_go() {
 
 void UCI::uci_loop() {
 
-    std::cout << std::string(ENGINE_NAME) + " " + std::string(ENGINE_VERSION) + " by " + std::string(ENGINE_AUTHOR) << std::endl;
+    std::cout << ENGINE_NAME << ' ' << ENGINE_VERSION << engine_suffix << " by " << ENGINE_AUTHOR << std::endl;
     while (getline(std::cin, msg)) {
         tokens.clear();
 
@@ -181,23 +197,31 @@ void UCI::uci_loop() {
         }
 
         else if (msg == "uci") {
-            std::cout << "id name " + std::string(ENGINE_NAME) + " " + std::string(ENGINE_VERSION) << std::endl;
+            std::cout << "id name " << ENGINE_NAME << ' ' << ENGINE_VERSION << engine_suffix << std::endl;
             std::cout << "id author Alexander Tian" << std::endl;
 
             std::cout << "option name Hash type spin default " << DEFAULT_TT_SIZE << " min " << 1 << " max " << 24576
                       << std::endl;
 
-            std::cout << "option name Threads type spin default " << 1 << " min " << 1 << " max " << 1024
+            std::cout << "option name Threads type spin default " << 1 << " min " << 1 << " max " << max_uci_threads
                       << std::endl;
 
+#ifndef SF_OB
             std::cout << "option name UCI_Chess960 type check default false"
                       << std::endl;
+#endif
 
             std::cout << "option name UCI_ShowWDL type check default false"
                       << std::endl;
 
-            std::cout << "option name UseNNUE type check default true"
-                      << std::endl;
+#ifdef SF_STUDY
+            std::cout << "option name StudyEval type combo default "
+                      << (DEFAULT_STUDY_STOCKFISH ? "Stockfish" : "Ceres")
+                      << " var Ceres var Stockfish\n"
+                      << "option name StudyScale type spin default 1000 min 1 max 3000" << std::endl;
+#else
+            std::cout << "option name UseNNUE type check default true" << std::endl;
+#endif
 
             std::cout << "option name MultiPV type spin default " << 1 << " min " << 1 << " max " << 256
                       << std::endl;
@@ -215,7 +239,9 @@ void UCI::uci_loop() {
 
             }
 #endif
-#ifdef ALTAIR_NETWORK_ID
+#ifdef SF_OB
+            std::cout << "info string NNUE Stockfish 19 1A298AA5 (nn-1a298aa575a0.nnue)" << std::endl;
+#elif defined(ALTAIR_NETWORK_ID)
             std::cout << "info string NNUE " ALTAIR_NETWORK_ID << std::endl;
 #else
             std::cout << "info string NNUE bundled Ceres" << std::endl;
@@ -234,26 +260,47 @@ void UCI::uci_loop() {
             }
 
             else if (tokens[2] == "Threads") {
-                engine->num_threads = std::clamp(std::stoi(tokens[4]), 1, 1024);
+                engine->num_threads = std::clamp(std::stoi(tokens[4]), 1, max_uci_threads);
                 engine->thread_states.resize(engine->num_threads);
                 if (engine->num_threads > 1) engine->clear_tt();
                 // A vector relocation can invalidate the position's accumulator pointer.
                 engine->thread_states[0].position.ensure_stable();
             }
 
+#ifndef SF_OB
             else if (tokens[2] == "UCI_Chess960") {
                 engine->thread_states[0].position.fischer_random_chess = tokens[4] == "true";
             }
+#endif
 
             else if (tokens[2] == "UCI_ShowWDL") {
                 engine->show_wdl = tokens[4] == "true";
             }
 
+#ifdef SF_STUDY
+            else if (tokens[2] == "StudyEval") {
+                if (tokens[4] != "Ceres" && tokens[4] != "Stockfish") {
+                    std::cout << "info string Invalid StudyEval" << std::endl;
+                    continue;
+                }
+                const bool enabled = tokens[4] == "Stockfish";
+                if (enabled != engine->study_stockfish) engine->clear_tt();
+                if (enabled) sf_preload();
+                engine->study_stockfish = enabled;
+            }
+
+            else if (tokens[2] == "StudyScale") {
+                const int scale = std::clamp(std::stoi(tokens[4]), 1, 3000);
+                if (scale != engine->study_scale) engine->clear_tt();
+                engine->study_scale = scale;
+            }
+#else
             else if (tokens[2] == "UseNNUE") {
                 const bool enabled = tokens[4] == "true";
                 if (enabled != engine->use_nnue) engine->clear_tt();
                 engine->use_nnue = enabled;
             }
+#endif
 
             else if (tokens[2] == "MultiPV") {
                 engine->multi_pv = std::clamp(std::stoi(tokens[4]), 1, 256);
@@ -302,7 +349,11 @@ void UCI::uci_loop() {
 
         else if (tokens[0] == "bench") {
             stop_search();
+#ifdef SF_OB
+            run_bench(*engine, 11);
+#else
             run_bench(*engine, BENCH_DEPTH);
+#endif
         }
 
         else if (tokens[0] == "stats") {
@@ -318,6 +369,24 @@ void UCI::uci_loop() {
             print_search_tuning_config();
 #endif
         }
+
+#ifdef SF_STUDY
+        else if (tokens[0] == "studyprobe") {
+            stop_search();
+            const auto& state = engine->thread_states[0];
+            const Position& position = state.position;
+            if (position.is_attacked(position.get_king_pos(position.side), position.side)) {
+                std::cout << "info string studyprobe check" << std::endl;
+                continue;
+            }
+            const auto result = sf_evaluate(position, state.fifty_move, false);
+            const Score ceres = position.nnue_state.evaluate(position, position.side);
+            std::cout << "info string studyprobe psqt " << result.psqt
+                      << " positional " << result.positional
+                      << " raw " << result.raw << " final " << result.score
+                      << " ceres " << ceres << std::endl;
+        }
+#endif
 
         else if (tokens[0] == "evaluate") {
             stop_search();

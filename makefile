@@ -1,122 +1,48 @@
-
-# engine name
-EXE      = Altair
-
-SOURCES      := src/evaluation_classic.cpp src/main.cpp src/move.cpp src/perft.cpp src/position.cpp src/search.cpp \
-				src/useful.cpp src/uci.cpp src/bench.cpp src/see.cpp src/bitboard.cpp src/move_ordering.cpp \
-				src/datagen.cpp src/nnue.cpp src/timeman.cpp
-
-TEST_SOURCES 	   := tests/maxheap_test.cpp
-ENGINE_LIB_SOURCES := $(filter-out src/main.cpp, $(SOURCES))
-
-CXXFLAGS     := -O3 -std=c++20 -march=native -Wall -Wextra -pedantic -DNDEBUG -flto -DALTAIR_SRC_DIR=\"src/\"
-TEST_CXXFLAGS := -O0 -g -std=c++20 -Wall -Wextra -pedantic
-
-CXX          := clang++
-SUFFIX       :=
-
-PGO := true
-
-LLVM_PROF_CMD = llvm-profdata
-
-ifeq ($(native),1)
-    CXXFLAGS += -march=native
-
-    ifeq (,$(shell where llvm-profdata))
-    	override PGO := off
+# Altair search with the Stockfish 19 evaluator. See SF19.md.
+CXX := clang++
+EXE ?= AltairSF19
+SF := vendor/stockfish/src
+OUT := build/$(notdir $(EXE))-sf19
+COMMON := -std=c++20 -O3 -DNDEBUG -pthread -MMD -MP
+ARCH := $(shell uname -m)
+SFLAGS := -DIS_64BIT -DUSE_POPCNT
+ifeq ($(ARCH),x86_64)
+    COMMON += -march=x86-64-v3
+    SFLAGS += -DUSE_AVX2 -DUSE_SSE41 -DUSE_SSSE3 -DUSE_SSE2
+else ifneq ($(filter arm64 aarch64,$(ARCH)),)
+    COMMON += -march=native
+    SFLAGS += -DUSE_NEON=8 -DUSE_NEON_DOTPROD
+else
+    $(error Requires x86-64-v3 or ARM64 with dot product)
+endif
+ifeq ($(shell uname -s),Linux)
+    LDLIBS += -latomic -lrt
+    ifneq (,$(findstring clang,$(CXX)))
+        SFLAGS += -fconstexpr-steps=500000000
     endif
 endif
+AFLAGS := -DSF_STUDY -DSF_OB -DALTAIR_SRC_DIR=\"src/\"
+SSRC := $(filter-out $(SF)/main.cpp,$(wildcard $(SF)/*.cpp $(SF)/nnue/*.cpp $(SF)/nnue/features/*.cpp $(SF)/syzygy/*.cpp))
+SOBJ := $(patsubst $(SF)/%.cpp,$(OUT)/sf/%.o,$(SSRC))
+AOBJ := $(patsubst src/%.cpp,$(OUT)/alt/%.o,$(wildcard src/*.cpp))
+NET := nn-1a298aa575a0.nnue
+EVALFILE ?= $(NET)
+SHA := 1a298aa575a085434d29027978dc36867fe9c5bcea9376654b7a8eba1e52dfc2
 
-# Detect Windows
-ifeq ($(OS), Windows_NT)
-    SUFFIX   := .exe
-    CXXFLAGS += -static
-    CXXFLAGS += -fuse-ld=lld
-else
-
-    DETECTED_OS := $(shell uname -s)
-    ifneq (,$(findstring clang,$(shell $(CXX) --version)))
-        ifneq ($(DETECTED_OS), Darwin)
-            CXXFLAGS += -fuse-ld=lld
-
-            ifeq (,$(shell which llvm-profdata))
-              	override PGO := false
-            endif
-        else
-            LLVM_PROF_CMD = xcrun llvm-profdata
-        endif
-    else
-    	override PGO := false
-    endif
-	CXXFLAGS += -pthread
-
-endif
-
-OUT := $(EXE)$(SUFFIX)
-TEST_OUT := tests/heap_test$(SUFFIX)
-BUILD := build/$(notdir $(OUT))
-OBJECTS := $(patsubst src/%.cpp,$(BUILD)/%.o,$(SOURCES))
-LIB_OBJECTS := $(filter-out $(BUILD)/main.o,$(OBJECTS))
-
-# The same revision can be built with two different networks by OpenBench.
-# Rebuild all translation units together, even when reusing the output name.
-.PHONY: make pgo prepare selfplay
-make: $(OBJECTS)
-	$(CXX) $(CXXFLAGS) -o "$(OUT)" $^
-
-$(BUILD)/%.o: src/%.cpp prepare
-	$(CXX) $(filter-out -fuse-ld=lld -static,$(CXXFLAGS)) -c $< -o $@
-
-ifneq ($(origin EVALFILE),undefined)
-    export EVALFILE
-    PYTHON ?= $(if $(filter Windows_NT,$(OS)),python,python3)
-    CXXFLAGS += -include $(BUILD)/network.h
-    PACK_NET = $(PYTHON) tools/build_nnue.py "$(BUILD)"
-endif
-
-prepare:
-	mkdir -p "$(BUILD)"
-	$(PACK_NET)
-
-SELFPLAY_EXE ?= selfplay
-selfplay: $(LIB_OBJECTS)
-	$(CXX) $(CXXFLAGS) -Isrc -o "$(SELFPLAY_EXE)$(SUFFIX)" tools/selfplay.cpp $^
-
-pgo: prepare
-ifeq ($(PGO), true)
-	$(CXX) $(CXXFLAGS) -fprofile-instr-generate -o $(OUT) $(SOURCES)
-
-ifeq ($(OS), Windows_NT)
-	$(OUT) bench 20
-else
-	./$(OUT) bench 20
-endif
-
-	$(LLVM_PROF_CMD) merge -output="Altair.profdata" *.profraw
-	$(CXX) $(CXXFLAGS) -o $(OUT) $(SOURCES) -fprofile-instr-use="Altair.profdata"
-	rm "Altair.profdata"
-	rm *.profraw
-
-else
-	$(CXX) $(CXXFLAGS) -o $(OUT) $(SOURCES)
-endif
-
-tests: $(TEST_OUT)
-$(TEST_OUT): prepare
-	$(CXX) $(filter-out -flto -DNDEBUG,$(CXXFLAGS)) $(TEST_CXXFLAGS) -o $(TEST_OUT) $(TEST_SOURCES) $(ENGINE_LIB_SOURCES)
-
-test: $(TEST_OUT)
-	./$(TEST_OUT)
-
-.PHONY: test-positions
-test-positions: prepare
-	$(CXX) $(filter-out -flto -DNDEBUG,$(CXXFLAGS)) -Isrc tests/dfrc_test.cpp \
-		src/position.cpp src/move.cpp src/bitboard.cpp src/useful.cpp src/nnue.cpp -o $(EXE)-dfrc-test$(SUFFIX)
-	"$(abspath $(EXE)-dfrc-test$(SUFFIX))"
-	$(CXX) $(filter-out -flto -DNDEBUG,$(CXXFLAGS)) -Isrc tests/repetition_test.cpp \
-		$(ENGINE_LIB_SOURCES) -o $(EXE)-repetition-test$(SUFFIX)
-	"$(abspath $(EXE)-repetition-test$(SUFFIX))"
-
-clean:
-	rm -f $(OBJECTS) $(BUILD)/net.bin $(BUILD)/network.h *.o
-
+.PHONY: all check-net
+all: $(EXE)
+check-net:
+	@mkdir -p "$(OUT)"
+	@python3 -c 'import hashlib,pathlib,sys; data=pathlib.Path(sys.argv[1]).read_bytes(); hashlib.sha256(data).hexdigest()==sys.argv[2] or sys.exit("Wrong Stockfish 19 network"); pathlib.Path(sys.argv[3]).write_bytes(data)' "$(EVALFILE)" "$(SHA)" "$(OUT)/$(NET)"
+$(OUT)/sf/%.o: $(SF)/%.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(COMMON) $(SFLAGS) -Wa,-I$(OUT) -c $< -o $@
+$(OUT)/sf/nnue/network.o: check-net
+$(OUT)/alt/%.o: src/%.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(COMMON) $(AFLAGS) -Wa,-Isrc -c $< -o $@
+$(OUT)/alt/nnue.o: src/ceres-net.bin
+$(OUT)/alt/sf_adapter.o: AFLAGS += $(SFLAGS) -I$(SF)
+$(EXE): $(AOBJ) $(SOBJ)
+	$(CXX) -pthread $^ $(LDLIBS) -o "$@"
+-include $(SOBJ:.o=.d) $(AOBJ:.o=.d)

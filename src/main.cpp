@@ -22,7 +22,11 @@ int main(int argc, char* argv[]) {
     }
 
     if (bench_flag) {
+#ifdef SF_OB
+        Ply depth = 11;
+#else
         Ply depth = BENCH_DEPTH;
+#endif
         if (argc >= 3) {
             std::string input_depth = argv[2];
             depth = std::stoi(input_depth);
@@ -32,6 +36,10 @@ int main(int argc, char* argv[]) {
     }
 
     if (datagen_flag) {
+#ifdef SF_OB
+        std::cerr << "Datagen is unavailable in the SF19 hybrid OpenBench build" << std::endl;
+        return 1;
+#else
         Datagen datagen{};
 
         if (argc < 3) {
@@ -52,6 +60,7 @@ int main(int argc, char* argv[]) {
         datagen.start_datagen();
 
         return 0;
+#endif
     }
 
     // Begin the UCI input loop

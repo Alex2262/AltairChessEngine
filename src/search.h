@@ -17,6 +17,18 @@ inline constexpr int correction_history_weight_scale = 1024;
 inline constexpr int correction_history_size = 16384;
 inline constexpr int correction_history_max = correction_history_grain * 64;
 
+#if defined(SF_OB) && !defined(SF_STUDY)
+#error "SF_OB requires SF_STUDY"
+#endif
+
+#ifdef SF_STUDY
+#ifdef SF_OB
+inline constexpr bool DEFAULT_STUDY_STOCKFISH = true;
+#else
+inline constexpr bool DEFAULT_STUDY_STOCKFISH = false;
+#endif
+#endif
+
 
 struct TT_Entry {                     // 22 bytes --> 24 bytes
     Hash  key        = 0;             // 8 bytes
@@ -146,6 +158,13 @@ public:
 
     std::atomic_bool stopped{true};
     bool use_nnue = true;
+#ifdef SF_STUDY
+    // The Stockfish adapter has one shared evaluation stack and cache.
+    bool study_stockfish = DEFAULT_STUDY_STOCKFISH;
+    int study_scale = 1000;  // permille, Stockfish final score only
+    uint64_t study_calls = 0;
+    uint64_t study_checks = 0;
+#endif
     bool print_thinking = true;
     bool root_only() const { return !print_thinking && multi_pv == 1 && num_threads == 1; }
     bool datagen = false;
