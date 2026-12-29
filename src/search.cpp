@@ -211,7 +211,8 @@ void Engine::record_tt_entry(int thread_id, Hash hash_key, Score score, short tt
 
     Ply artificial_depth = depth + 3 + 2 * tt_pv;
 
-    if (tt_entry.key != hash_key || artificial_depth >= tt_entry.depth || tt_flag == HASH_FLAG_EXACT) {
+    const bool key_changed = tt_entry.key != hash_key;
+    if (key_changed || artificial_depth >= tt_entry.depth || tt_flag == HASH_FLAG_EXACT) {
         tt_entry.key        = hash_key;
         tt_entry.depth      = depth;
         tt_entry.flag       = tt_flag;
@@ -219,7 +220,7 @@ void Engine::record_tt_entry(int thread_id, Hash hash_key, Score score, short tt
         tt_entry.evaluation = static_eval;
         tt_entry.pv_node    = tt_pv;
 
-        if (tt_flag != HASH_FLAG_UPPER || tt_entry.key != hash_key || tt_entry.move == NO_MOVE) {
+        if (tt_flag != HASH_FLAG_UPPER || key_changed || tt_entry.move == NO_MOVE) {
             tt_entry.move = move;
         }
     }
@@ -259,7 +260,8 @@ void Engine::record_tt_entry_q(int thread_id, Hash hash_key, Score score, short 
     if      (score < -MATE_BOUND) score -= thread_states[thread_id].search_ply;
     else if (score >  MATE_BOUND) score += thread_states[thread_id].search_ply;
 
-    if (tt_entry.key != hash_key || tt_flag == HASH_FLAG_EXACT) {
+    const bool key_changed = tt_entry.key != hash_key;
+    if (key_changed || tt_flag == HASH_FLAG_EXACT) {
         tt_entry.key        = hash_key;
         tt_entry.depth      = -1;
         tt_entry.flag       = tt_flag;
@@ -267,7 +269,7 @@ void Engine::record_tt_entry_q(int thread_id, Hash hash_key, Score score, short 
         tt_entry.evaluation = static_eval;
         tt_entry.pv_node    = tt_pv;
 
-        if (tt_flag != HASH_FLAG_UPPER || tt_entry.key != hash_key || tt_entry.move == NO_MOVE) {
+        if (tt_flag != HASH_FLAG_UPPER || key_changed || tt_entry.move == NO_MOVE) {
             tt_entry.move = move;
         }
     }
