@@ -687,10 +687,11 @@ bool Position::make_move(Move move, State& state, Ply& fifty_move) {
         auto promotion_piece = static_cast<Piece>(move.promotion_type() + 1 + side * COLOR_OFFSET);
         place_piece(promotion_piece, target_square);
         state.activations.push_back({promotion_piece, target_square});
-        hash_key ^= ZobristHashKeys.piece_hash_keys[promotion_piece][target_square];
-        np_hash_key ^= selected_target_hash;
-        if (is_major(promotion_piece)) major_hash_key ^= selected_target_hash;
-        else if (is_minor(promotion_piece)) minor_hash_key ^= selected_target_hash;
+        const Hash promotion_hash = ZobristHashKeys.piece_hash_keys[promotion_piece][target_square];
+        hash_key ^= promotion_hash;
+        np_hash_key ^= promotion_hash;
+        if (is_major(promotion_piece)) major_hash_key ^= promotion_hash;
+        else if (is_minor(promotion_piece)) minor_hash_key ^= promotion_hash;
     }
 
     // Remove the piece from the source square except for some FRC edge cases
