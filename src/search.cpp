@@ -181,6 +181,7 @@ short Engine::probe_tt_entry(int thread_id, Hash hash_key, Score alpha, Score be
         return_entry.flag = tt_entry.flag;
 
         return_entry.score = tt_entry.score;
+        return_entry.evaluation = tt_entry.evaluation;
 
         // Adjust mate scores based on ply
         if (return_entry.score < -MATE_BOUND) return_entry.score += thread_states[thread_id].search_ply;
@@ -663,9 +664,8 @@ Score negamax(Engine& engine, Score alpha, Score beta, Ply depth, bool do_null, 
 
     // Save the current evaluation
     if (!in_check) {
-        raw_eval = engine.probe_tt_evaluation(position.hash_key);
-        if (singular_search) raw_eval = position.state_stack[thread_state.search_ply - 1].static_eval;
-        if (eval == NO_EVALUATION) raw_eval = engine.evaluate(thread_id);
+        raw_eval = tt_entry.evaluation;
+        if (raw_eval == NO_EVALUATION) raw_eval = engine.evaluate(thread_id);
 
         eval = thread_state.correct_evaluation(raw_eval);
         position.state_stack[thread_state.search_ply].static_eval = eval;
