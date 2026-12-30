@@ -18,6 +18,8 @@ endif
 ifeq ($(shell uname -s),Linux)
     LDLIBS += -Wl,--gc-sections -latomic -lrt
     ifneq (,$(findstring clang,$(CXX)))
+        # Match Altair's Linux clang toolchain and its lld-specific flags.
+        LDLIBS += -fuse-ld=lld
         SFLAGS += -fconstexpr-steps=500000000
     endif
 endif
