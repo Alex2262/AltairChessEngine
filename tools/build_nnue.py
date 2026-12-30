@@ -23,10 +23,18 @@ def prepare(data):
         words = memoryview(data).cast('h')
         heads = words[769 * width:-1]
         # Keep SIMD products and the scaled score within the engine's ranges.
-        bound = sum(map(abs, heads)) * 255**2
+        dot = sum(map(abs, heads)) * 255**2
+        bias = words[-1]
+        if layout == 'Quad':
+            # Squared activations lie in [0, 255**2]. Each dot endpoint
+            # is a multiple of 255, so the engine's division is exact there.
+            low = 255 * sum(weight for weight in heads if weight < 0) + bias
+            high = 255 * sum(weight for weight in heads if weight > 0) + bias
+            scaled = max(abs(low), abs(high)) * 400
+        else:
+            scaled = (dot // 255 + abs(bias)) * 400
         if (max(map(abs, words[:769 * width])) * 33 > 32767 or
-                max(map(abs, heads)) > 128 or bound >= 2**31 or
-                (bound // 255 + abs(words[-1])) * 400 >= 2**31):
+                max(map(abs, heads)) > 128 or dot >= 2**31 or scaled >= 2**31):
             raise ValueError('network exceeds Altair integer bounds')
         return name, width, data
     raise ValueError(f'unsupported network layout ({len(data)} bytes)')
