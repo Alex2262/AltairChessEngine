@@ -8,6 +8,11 @@ TARGET := $(EXE)
 ifeq ($(OS),Windows_NT)
     # OpenBench supplies a basename without .exe and may invoke native GNU make.
     TARGET := $(if $(filter %.exe,$(EXE)),$(EXE),$(EXE).exe)
+    # A Windows clang++ may default to the MSVC ABI, which disables
+    # incbin in Stockfish. Use the MinGW toolchain for that case.
+    ifneq (,$(findstring msvc,$(shell $(CXX) -dumpmachine)))
+        override CXX := g++
+    endif
     PYTHON ?= python
     POSITION_FLAGS := -I$(OUT)
     ARCH := x86_64
@@ -42,6 +47,8 @@ endif
 ifeq ($(OS),Windows_NT)
     ifneq (,$(findstring clang,$(CXX)))
         SFLAGS += -fconstexpr-steps=500000000
+    else
+        SFLAGS += -fconstexpr-ops-limit=500000000
     endif
 endif
 AFLAGS := -DSF_STUDY -DSF_OB -DALTAIR_SRC_DIR=\"src/\"
