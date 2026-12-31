@@ -13,7 +13,11 @@
 class Position;
 
 inline constexpr size_t INPUT_SIZE = 768;
-#ifdef ALTAIR_DUAL_WIDTH
+#if defined(ALTAIR_KING512)
+inline constexpr size_t LAYER1_SIZE = 512;
+inline constexpr size_t KING_INPUT_BUCKETS = 16;
+inline constexpr size_t MATERIAL_OUTPUT_BUCKETS = 8;
+#elif defined(ALTAIR_DUAL_WIDTH)
 inline constexpr size_t LAYER1_SIZE = ALTAIR_DUAL_WIDTH;
 inline constexpr size_t KING_INPUT_BUCKETS = 1;
 inline constexpr size_t MATERIAL_OUTPUT_BUCKETS = 1;
@@ -37,6 +41,20 @@ inline constexpr int16_t QAB = QA * QB;
 inline const auto CRELU_MIN_VEC = SIMD::get_int16_vec(CRELU_MIN);
 inline const auto QA_VEC        = SIMD::get_int16_vec(QA);
 
+#ifdef ALTAIR_KING512
+inline constexpr auto KING_BUCKET_MAP = [] {
+    std::array<int, 64> buckets{};
+    for (int square = 0; square < 64; ++square) {
+        const int file = square % 8;
+        const int rank = square / 8;
+        const int folded_file = std::min(file, 7 - file);
+        const int bucket = rank == 0 ? folded_file : (rank == 1 ? 4 : 6) + folded_file / 2;
+        // The mirrored rows have their own refresh cache entries.
+        buckets[square] = bucket + (file >= 4 ? 8 : 0);
+    }
+    return buckets;
+}();
+#else
 inline constexpr int KING_BUCKET_MAP[64] = {
 #ifndef ALTAIR_DUAL_WIDTH
         0, 0, 0, 1, 1, 2, 2, 2,
@@ -49,8 +67,11 @@ inline constexpr int KING_BUCKET_MAP[64] = {
         3, 3, 3, 3, 4, 4, 4, 4,
 #endif
 };
+#endif
 
 struct alignas(64) NNUE_Params {
+    NNUE_Params();
+
     std::array<int16_t, KING_INPUT_BUCKETS * INPUT_SIZE * LAYER1_SIZE> feature_weights;
     std::array<int16_t, LAYER1_SIZE> feature_bias;
     std::array<int16_t, LAYER1_SIZE * 2 * MATERIAL_OUTPUT_BUCKETS> output_weights;

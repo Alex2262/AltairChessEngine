@@ -7,6 +7,11 @@ import sys
 
 
 CERES_BYTES = 2 * (3857 * 1024 + 8)
+KING512_WIDTH = 512
+KING512_FT_ROWS = 8 * 768
+KING512_BUCKETS = 8
+KING512_BYTES = 2 * ((KING512_FT_ROWS + 1 + 2 * KING512_BUCKETS) * KING512_WIDTH
+                    + KING512_BUCKETS)
 
 
 def expand_quad(data, width):
@@ -19,11 +24,38 @@ def expand_quad(data, width):
     return features + rows[768] * 2 + heads + data[-2:]
 
 
+def expand_king512(data):
+    words = memoryview(data).cast('h')
+    head_start = (KING512_FT_ROWS + 1) * KING512_WIDTH
+    if max(map(abs, words[:head_start])) * 33 > 32767:
+        raise ValueError('network exceeds Altair integer bounds')
+    for bucket in range(KING512_BUCKETS):
+        head = words[head_start + bucket:-KING512_BUCKETS:KING512_BUCKETS]
+        if max(map(abs, head)) > 128:
+            raise ValueError('network exceeds Altair integer bounds')
+        positive = sum(weight for weight in head if weight > 0)
+        negative = sum(weight for weight in head if weight < 0)
+        dot = (positive - negative) * 255**2
+        bias = words[-KING512_BUCKETS + bucket]
+        scaled = max(abs(255 * positive + bias), abs(255 * negative + bias)) * 400
+        if max(dot, scaled) >= 2**31:
+            raise ValueError('network exceeds Altair integer bounds')
+
+    # Keep the square index unchanged at runtime by including both orientations.
+    stride = 2 * KING512_WIDTH
+    weights = memoryview(data)[:KING512_FT_ROWS * stride]
+    reflected = b''.join(weights[(i ^ 7) * stride:((i ^ 7) + 1) * stride]
+                         for i in range(KING512_FT_ROWS))
+    return b''.join((weights, reflected, memoryview(data)[len(weights):]))
+
+
 def prepare(data):
     if sys.byteorder != 'little':
         raise ValueError('Altair networks require a little-endian host')
     if len(data) in (CERES_BYTES, CERES_BYTES + 48):
         return 'Ceres1024', None, data
+    if len(data) == KING512_BYTES:
+        return 'King512', KING512_WIDTH, expand_king512(data)
 
     for layout, stride, maximum in [('Dual', 771, 1024), ('Quad', 773, 512)]:
         width, remainder = divmod(len(data) - 2, stride * 2)
@@ -61,7 +93,9 @@ def main():
     network.write_bytes(payload)
     defines = [f'#define ALTAIR_EVALFILE "{network.as_posix()}"',
                f'#define ALTAIR_NETWORK_ID "{name} {digest}"']
-    if width:
+    if name == 'King512':
+        defines.append('#define ALTAIR_KING512')
+    elif width:
         defines.append(f'#define ALTAIR_DUAL_WIDTH {width}')
     (folder / 'network.h').write_text('\n'.join(defines) + '\n', encoding='ascii')
 

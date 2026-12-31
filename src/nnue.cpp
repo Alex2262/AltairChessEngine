@@ -21,19 +21,19 @@
 INCBIN(nnue, ALTAIR_EVALFILE);
 
 // Raw files can omit the trailing alignment padding. Read only the payload.
-const NNUE_Params nnue_parameters = [] {
-    NNUE_Params p;
-    constexpr size_t bytes = offsetof(NNUE_Params, output_bias) + sizeof(p.output_bias);
-    if (gnnueSize != bytes && gnnueSize != sizeof(p)) std::abort();
-    std::memcpy(&p, gnnueData, bytes);
+NNUE_Params::NNUE_Params() {
+    constexpr size_t bytes = offsetof(NNUE_Params, output_bias) + sizeof(output_bias);
+    if (gnnueSize != bytes && gnnueSize != sizeof(NNUE_Params)) std::abort();
+    std::memcpy(this, gnnueData, bytes);
     if constexpr (MATERIAL_OUTPUT_BUCKETS > 1) {
-        const auto heads = p.output_weights;
+        const auto heads = output_weights;
         for (size_t i = 0; i < 2 * LAYER1_SIZE; ++i)
             for (size_t j = 0; j < MATERIAL_OUTPUT_BUCKETS; ++j)
-                p.output_weights[j * 2 * LAYER1_SIZE + i] = heads[i * MATERIAL_OUTPUT_BUCKETS + j];
+                output_weights[j * 2 * LAYER1_SIZE + i] = heads[i * MATERIAL_OUTPUT_BUCKETS + j];
     }
-    return p;
-}();
+}
+
+const NNUE_Params nnue_parameters;
 
 #ifdef __ARM_FEATURE_MATMUL_INT8
 namespace {
