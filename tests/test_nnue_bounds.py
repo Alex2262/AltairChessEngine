@@ -30,19 +30,23 @@ class IntegerBounds(unittest.TestCase):
         data = network(11520, 11520)
         self.assertEqual(prepare(data), ('Quad512', 512, data))
 
-    def test_signed_score_bound_includes_bias(self):
-        limit = (2**31 - 1) // 400
-        for sign, sums in [(1, (21055, 0)), (-1, (0, 21055))]:
-            with self.subTest(sign=sign):
-                bias = sign * (limit - 21055 * 255)
-                data = network(*sums, bias)
+    def test_signed_dot_bound(self):
+        limit = (2**31 - 1) // 255**2
+        for positive, negative, bias in [(limit, 17000, 32767), (17000, limit, -32768)]:
+            with self.subTest(positive=positive, negative=negative):
+                data = network(positive, negative, bias)
                 self.assertEqual(prepare(data), ('Quad512', 512, data))
                 with self.assertRaisesRegex(ValueError, 'integer bounds'):
-                    prepare(network(*sums, bias + sign))
+                    prepare(network(positive + (bias > 0), negative + (bias < 0), bias))
+
+    def test_scaled_score_uses_wide_intermediate(self):
+        # Either endpoint can exceed the old int32 bound before division.
+        for bias in (32767, -32768):
+            with self.subTest(bias=bias):
+                data = network(22000, 22000, bias)
+                self.assertEqual(prepare(data), ('Quad512', 512, data))
 
     def test_other_guards(self):
-        with self.assertRaisesRegex(ValueError, 'integer bounds'):
-            prepare(network(17000, 17000))  # full dot product
         for index, value in [(0, 993), (-2, -129)]:
             data = array('h', [0]) * (773 * 512 + 1)
             data[index] = value
@@ -52,6 +56,8 @@ class IntegerBounds(unittest.TestCase):
     def test_dual_check_unchanged(self):
         with self.assertRaisesRegex(ValueError, 'integer bounds'):
             prepare(network(11520, 11520, stride=771))
+        with self.assertRaisesRegex(ValueError, 'integer bounds'):
+            prepare(network(22000, stride=771))
 
 
 if __name__ == '__main__':

@@ -202,6 +202,15 @@ inline int32_t coupled_update(Accumulator<LAYER1_SIZE>* a, int output_bucket, Co
 }
 }
 #endif
+
+namespace {
+inline Score scale_output(int32_t dot_over_qa, int16_t bias) {
+    if constexpr (FILE_VIEWS == 2)
+        return static_cast<Score>((static_cast<int64_t>(dot_over_qa) + bias) * SCALE / QAB);
+    return (dot_over_qa + bias) * SCALE / QAB;
+}
+} // namespace
+
 Score NNUE_State::evaluate(const Position& position, Color color) const {
 
     const int output_bucket = MATERIAL_OUTPUT_BUCKETS == 1 ? 0 :
@@ -212,7 +221,7 @@ Score NNUE_State::evaluate(const Position& position, Color color) const {
         const auto out = a->pending == 1
           ? coupled_update<false>(a,output_bucket,color)
           : coupled_update<true>(a,output_bucket,color);
-        return (out + nnue_parameters.output_bias[output_bucket]) * SCALE / QAB;
+        return scale_output(out, nnue_parameters.output_bias[output_bucket]);
     }
 #endif
     materialize();
@@ -229,7 +238,7 @@ Score NNUE_State::evaluate(const Position& position, Color color) const {
                         ? flatten(current_accumulator->white, current_accumulator->black, nnue_parameters.output_weights, output_bucket)
                         : flatten(current_accumulator->black, current_accumulator->white, nnue_parameters.output_weights, output_bucket);
 
-    return (output + nnue_parameters.output_bias[output_bucket]) * SCALE / QAB;
+    return scale_output(output, nnue_parameters.output_bias[output_bucket]);
 }
 
 std::pair<size_t, size_t> NNUE_State::get_feature_indices(Piece piece, Square sq) {

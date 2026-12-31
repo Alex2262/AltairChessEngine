@@ -23,6 +23,21 @@ def compact(width):
     return (rows + head + array('h', [-77])).tobytes()
 
 
+def compact_wide(sign):
+    width = 512
+    weight = 127 if sign > 0 else 128
+    full, tail = divmod((2**31 - 1) // 255**2, weight)
+    # Activate the full signed endpoint while keeping opposing weights in
+    # inactive lanes. The opposing +128 weight in the negative fixture
+    # forces the 16-bit path on ARM machines with the byte readout.
+    bias = array('h', [255]) * (full + 1) + array('h', [0]) * (width - full - 1)
+    head = array('h', [sign * weight]) * full + array('h', [sign * tail])
+    head += array('h', [-sign * weight]) * 100
+    head += array('h', [0]) * (4 * width - len(head))
+    output_bias = 32767 if sign > 0 else -32768
+    return (array('h', [0]) * (768 * width) + bias + head + array('h', [output_bias])).tobytes()
+
+
 def expanded(raw, width):
     step = 2 * width
     rows = [raw[i:i + step] for i in range(0, len(raw) - 2, step)]
@@ -49,10 +64,9 @@ def check_loader():
         data = array('h', [0]) * (773 * 64 + 1)
         data[index] = value
         invalid.append(data.tobytes())
-    # Safe individual values but unsafe scaled score or sum.
-    for width, weight in [(64, 100), (512, 127)]:
-        data = array('h', [0]) * (769 * width) + array('h', [weight]) * (4 * width)
-        invalid.append((data + array('h', [0])).tobytes())
+    # Safe individual values but unsafe same-sign dot product.
+    data = array('h', [0]) * (769 * 512) + array('h', [127]) * (4 * 512)
+    invalid.append((data + array('h', [0])).tobytes())
     for i, data in enumerate(invalid):
         try:
             prepare(data)
@@ -62,8 +76,9 @@ def check_loader():
     print('Layout and integer bound checks passed.', flush=True)
 
 
-def exercise(width, use_expansion):
-    raw = compact(width)
+def exercise(width, use_expansion, raw=None):
+    if raw is None:
+        raw = compact(width)
     data = expanded(raw, width) if use_expansion else raw
     with TemporaryDirectory(dir='build', prefix='quad-test-') as tmp:
         folder = Path(tmp).resolve().relative_to(Path.cwd().resolve())
@@ -90,3 +105,5 @@ if __name__ == '__main__':
     exercise(64, False)
     exercise(64, True)
     exercise(48, False)
+    exercise(512, False, compact_wide(1))
+    exercise(512, False, compact_wide(-1))
