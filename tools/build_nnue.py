@@ -12,6 +12,8 @@ KING512_FT_ROWS = 8 * 768
 KING512_BUCKETS = 8
 KING512_BYTES = 2 * ((KING512_FT_ROWS + 1 + 2 * KING512_BUCKETS) * KING512_WIDTH
                     + KING512_BUCKETS)
+THREAT512_BYTES = 2 * 5 * 64 * KING512_WIDTH
+THREAT512_MAX_ACTIVE = 15
 
 
 def expand_quad(data, width):
@@ -24,10 +26,12 @@ def expand_quad(data, width):
     return features + rows[768] * 2 + heads + data[-2:]
 
 
-def expand_king512(data):
+def expand_king512(data, threat_data=b''):
     words = memoryview(data).cast('h')
     head_start = (KING512_FT_ROWS + 1) * KING512_WIDTH
-    if max(map(abs, words[:head_start])) * 33 > 32767:
+    base_bound = max(map(abs, words[:head_start])) * 33
+    threat_bound = max(map(abs, memoryview(threat_data).cast('h')), default=0) * THREAT512_MAX_ACTIVE
+    if base_bound + threat_bound > 32767:
         raise ValueError('network exceeds Altair integer bounds')
     for bucket in range(KING512_BUCKETS):
         head = words[head_start + bucket:-KING512_BUCKETS:KING512_BUCKETS]
@@ -46,7 +50,7 @@ def expand_king512(data):
     weights = memoryview(data)[:KING512_FT_ROWS * stride]
     reflected = b''.join(weights[(i ^ 7) * stride:((i ^ 7) + 1) * stride]
                          for i in range(KING512_FT_ROWS))
-    return b''.join((weights, reflected, memoryview(data)[len(weights):]))
+    return b''.join((weights, reflected, memoryview(data)[len(weights):], threat_data))
 
 
 def prepare(data):
@@ -56,6 +60,10 @@ def prepare(data):
         return 'Ceres1024', None, data
     if len(data) == KING512_BYTES:
         return 'King512', KING512_WIDTH, expand_king512(data)
+    if len(data) == KING512_BYTES + THREAT512_BYTES:
+        base = memoryview(data)[:KING512_BYTES]
+        threats = memoryview(data)[KING512_BYTES:]
+        return 'Threat512', KING512_WIDTH, expand_king512(base, threats)
 
     for layout, stride, maximum in [('Dual', 771, 1024), ('Quad', 773, 512)]:
         width, remainder = divmod(len(data) - 2, stride * 2)
@@ -93,10 +101,12 @@ def main():
     network.write_bytes(payload)
     defines = [f'#define ALTAIR_EVALFILE "{network.as_posix()}"',
                f'#define ALTAIR_NETWORK_ID "{name} {digest}"']
-    if name == 'King512':
+    if name in ('King512', 'Threat512'):
         defines.append('#define ALTAIR_KING512')
     elif width:
         defines.append(f'#define ALTAIR_DUAL_WIDTH {width}')
+    if name == 'Threat512':
+        defines.append('#define ALTAIR_THREAT512')
     (folder / 'network.h').write_text('\n'.join(defines) + '\n', encoding='ascii')
 
 

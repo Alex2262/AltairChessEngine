@@ -76,6 +76,9 @@ struct alignas(64) NNUE_Params {
     std::array<int16_t, LAYER1_SIZE> feature_bias;
     std::array<int16_t, LAYER1_SIZE * 2 * MATERIAL_OUTPUT_BUCKETS> output_weights;
     std::array<int16_t, MATERIAL_OUTPUT_BUCKETS> output_bias;
+#ifdef ALTAIR_THREAT512
+    alignas(64) std::array<int16_t, (QUEEN + 1) * N_SQUARES * LAYER1_SIZE> threat_weights;
+#endif
 };
 
 extern const NNUE_Params nnue_parameters;

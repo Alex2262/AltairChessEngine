@@ -60,7 +60,7 @@ def check_rejections(raw):
             raise AssertionError(f"Accepted unsafe King512 weights at word {start}")
 
 
-def score(raw, fen):
+def score(raw, fen, victims=()):
     def word(index):
         return struct.unpack_from("<h", raw, 2 * index)[0]
 
@@ -92,6 +92,11 @@ def score(raw, fen):
                 square = 8 * (r if white else 7 - r) + (f if king_file < 4 else 7 - f)
                 plane = PIECES.index(piece if white else piece.swapcase())
                 value += word(((bucket * 12 + plane) * 64 + square) * WIDTH + lane)
+            if view == 0:
+                for victim, r, f in victims:
+                    square = 8 * (r if white else 7 - r) + (f if king_file < 4 else 7 - f)
+                    plane = PIECES.index(victim.upper())
+                    value += word(BIAS + 8 + (plane * 64 + square) * WIDTH + lane)
             dot += min(255, max(0, value)) ** 2 * word(HEAD + (view * WIDTH + lane) * 8 + output)
     return truncate((truncate(dot, 255) + word(BIAS + output)) * 400, 255 * 64)
 

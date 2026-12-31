@@ -23,7 +23,12 @@ INCBIN(nnue, ALTAIR_EVALFILE);
 // Raw files can omit the trailing alignment padding. Read only the payload.
 NNUE_Params::NNUE_Params() {
     constexpr size_t bytes = offsetof(NNUE_Params, output_bias) + sizeof(output_bias);
+#ifdef ALTAIR_THREAT512
+    if (gnnueSize != bytes + sizeof(threat_weights)) std::abort();
+    std::memcpy(threat_weights.data(), gnnueData + bytes, sizeof(threat_weights));
+#else
     if (gnnueSize != bytes && gnnueSize != sizeof(NNUE_Params)) std::abort();
+#endif
     std::memcpy(this, gnnueData, bytes);
     if constexpr (MATERIAL_OUTPUT_BUCKETS > 1) {
         const auto heads = output_weights;
@@ -50,13 +55,14 @@ struct alignas(64) Head8 {
 };
 const Head8 compact;
 
-inline int32_t flatten8(const int16_t* features, const int8_t* w) {
+template <unsigned Unroll, typename Load>
+inline int32_t flatten8(Load load, const int8_t* w) {
     using namespace SIMD;
     int32x4_t lo = vdupq_n_s32(0), hi = lo;
-    #pragma clang loop unroll_count(4)
+    #pragma clang loop unroll_count(Unroll)
     for (size_t i=0; i<LAYER1_SIZE; i+=16) {
-        auto x = vld1q_s16(features+i);
-        auto y = vld1q_s16(features+i+8);
+        auto x = load(i);
+        auto y = load(i+8);
         auto u = vqmovun_high_s16(vqmovun_s16(x), y);
         auto p = vreinterpretq_u8_u16(vmull_u8(vget_low_u8(u), vget_low_u8(u)));
         auto q = vreinterpretq_u8_u16(vmull_high_u8(u,u));
@@ -108,35 +114,11 @@ void NNUE_State::reset_side(const Position& position, Color color) {
 
 #ifdef __ARM_NEON
 namespace {
-template <bool Capture>
-inline int32_t coupled_side(int16_t* __restrict dst, const int16_t* parent,
-                             const int16_t* add, const int16_t* sub, const int16_t* victim,
-                             const int16_t* weight) {
-
+template <typename Load>
+inline int32_t flatten_side(Load load, const int16_t* weight) {
 #ifdef __ARM_FEATURE_MATMUL_INT8
-    if (compact.valid) {
-        using namespace SIMD;
-        const auto* w=compact.data.data() + (weight-nnue_parameters.output_weights.data());
-        int32x4_t lo = vdupq_n_s32(0), hi = lo;
-        #pragma clang loop unroll_count(2)
-        for(size_t i=0;i<LAYER1_SIZE;i+=16) {
-            auto x = vsubq_s16(vaddq_s16(vld1q_s16(parent+i), vld1q_s16(add+i)), vld1q_s16(sub+i));
-            auto y = vsubq_s16(vaddq_s16(vld1q_s16(parent+i+8), vld1q_s16(add+i+8)), vld1q_s16(sub+i+8));
-            if constexpr (Capture) {
-                x = vsubq_s16(x, vld1q_s16(victim+i));
-                y = vsubq_s16(y, vld1q_s16(victim+i+8));
-            }
-            vst1q_s16(dst+i,x);
-            vst1q_s16(dst+i+8,y);
-            auto u = vqmovun_high_s16(vqmovun_s16(x), y);
-            auto p = vreinterpretq_u8_u16(vmull_u8(vget_low_u8(u), vget_low_u8(u)));
-            auto q = vreinterpretq_u8_u16(vmull_high_u8(u,u));
-            const auto weight8 = vld1q_s8(w+i);
-            lo = vusdotq_s32(lo, vuzp1q_u8(p,q), weight8);
-            hi = vusdotq_s32(hi, vuzp2q_u8(p,q), weight8);
-        }
-        return vaddvq_s32(vaddq_s32(lo,vshlq_n_s32(hi,8)));
-    }
+    if (compact.valid)
+        return flatten8<2>(load, compact.data.data() + (weight - nnue_parameters.output_weights.data()));
 #endif
     using namespace SIMD;
     int32x4_t a = vdupq_n_s32(0), b = a, c = a, d = a;
@@ -145,16 +127,8 @@ inline int32_t coupled_side(int16_t* __restrict dst, const int16_t* parent,
     static_assert(LAYER1_SIZE % 16 == 0);
     #pragma clang loop unroll_count(2)
     for (size_t i=0; i<LAYER1_SIZE; i+=16) {
-        auto x = vsubq_s16(vaddq_s16(vld1q_s16(parent+i), vld1q_s16(add+i)), vld1q_s16(sub+i));
-        auto y = vsubq_s16(vaddq_s16(vld1q_s16(parent+i+8), vld1q_s16(add+i+8)), vld1q_s16(sub+i+8));
-        if constexpr (Capture) {
-            x = vsubq_s16(x, vld1q_s16(victim+i));
-            y = vsubq_s16(y, vld1q_s16(victim+i+8));
-        }
-        vst1q_s16(dst+i,x);
-        vst1q_s16(dst+i+8,y);
-        x = vminq_s16(vmaxq_s16(x,zero),cap);
-        y = vminq_s16(vmaxq_s16(y,zero),cap);
+        const auto x = vminq_s16(vmaxq_s16(load(i),zero),cap);
+        const auto y = vminq_s16(vmaxq_s16(load(i+8),zero),cap);
         const auto xw = vmulq_s16(x, vld1q_s16(weight+i));
         const auto yw = vmulq_s16(y, vld1q_s16(weight+i+8));
         a = vmlal_s16(a,vget_low_s16(x),vget_low_s16(xw));
@@ -165,27 +139,141 @@ inline int32_t coupled_side(int16_t* __restrict dst, const int16_t* parent,
     return vaddvq_s32(vaddq_s32(vaddq_s32(a,b),vaddq_s32(c,d)));
 }
 
-template<bool Capture>
-inline int32_t coupled_update(Accumulator<LAYER1_SIZE>* a, int output_bucket, Color color) {
+template <size_t N>
+using ThreatRows = std::array<const int16_t*, N>;
+
+template <size_t N>
+inline SIMD::int16x8_t add_threats(SIMD::int16x8_t value, size_t i, const ThreatRows<N>& threats) {
+    using namespace SIMD;
+    for (const auto* row : threats) value = vaddq_s16(value, vld1q_s16(row + i));
+    return value;
+}
+
+template <bool Capture, size_t N>
+inline int32_t coupled_side(int16_t* __restrict dst, const int16_t* parent,
+                            const int16_t* add, const int16_t* sub, const int16_t* victim,
+                            const int16_t* weight, const ThreatRows<N>& threats) {
+    using namespace SIMD;
+    const auto load = [&](size_t i) {
+        auto value = vsubq_s16(vaddq_s16(vld1q_s16(parent+i), vld1q_s16(add+i)), vld1q_s16(sub+i));
+        if constexpr (Capture) value = vsubq_s16(value, vld1q_s16(victim+i));
+        vst1q_s16(dst+i, value);
+        return add_threats(value, i, threats);
+    };
+    return flatten_side(load, weight);
+}
+
+int32_t combine_sides(int32_t mover, int32_t opponent) {
+    return static_cast<int32_t>(uint32_t(mover) + uint32_t(opponent)) / QA;
+}
+
+template <bool Capture, size_t N = 0>
+inline int32_t coupled_update(Accumulator<LAYER1_SIZE>* a, int output_bucket, Color color,
+                              const ThreatRows<N>& threats = {}) {
     const auto w = nnue_parameters.feature_weights.data();
     const auto& [d, s, v] = a->delta;
     const int16_t* head = nnue_parameters.output_weights.data() + output_bucket*2*LAYER1_SIZE;
-    const int32_t x = coupled_side<Capture>(a->white.data(), a[-1].white.data(),
-                     w+d.first*LAYER1_SIZE,w+s.first*LAYER1_SIZE,
-                     Capture ? w+v.first*LAYER1_SIZE : nullptr,
-                     head + color*LAYER1_SIZE);
-    const int32_t y = coupled_side<Capture>(a->black.data(), a[-1].black.data(),
-                     w+d.second*LAYER1_SIZE,w+s.second*LAYER1_SIZE,
-                     Capture ? w+v.second*LAYER1_SIZE : nullptr,
-                     head + (~color)*LAYER1_SIZE);
+    const auto evaluate_side = [&](Color side, const int16_t* weights, const auto& rows) {
+        const auto index = [side](const auto& pair) { return side == WHITE ? pair.first : pair.second; };
+        auto& dst = side == WHITE ? a->white : a->black;
+        const auto& parent = side == WHITE ? a[-1].white : a[-1].black;
+        return coupled_side<Capture>(dst.data(), parent.data(), w + index(d)*LAYER1_SIZE,
+                                     w + index(s)*LAYER1_SIZE, Capture ? w + index(v)*LAYER1_SIZE : nullptr,
+                                     weights, rows);
+    };
+    const auto mover = evaluate_side(color, head, threats);
+    const auto opponent = evaluate_side(~color, head + LAYER1_SIZE, ThreatRows<0>{});
     a->pending = 0;
-    return static_cast<int32_t>(uint32_t(x)+uint32_t(y))/QA;
+    return combine_sides(mover, opponent);
 }
 }
 #endif
+
+namespace {
+constexpr auto flatten = []() {
+    if constexpr (SIMD::ARCH == SIMD::Arch::AUTO ||
+                  LAYER1_SIZE % std::max<size_t>(1, SIMD::REGISTER_SIZE) != 0)
+        return NNUE_State::screlu_flatten;
+    return NNUE_State::screlu_flatten_simd;
+}();
+
+#ifdef ALTAIR_THREAT512
+#ifdef __ARM_NEON
+template <size_t N>
+int32_t flatten_few_threats(const NNUE_State& state, Color color, int output_bucket,
+                            const ThreatRows<N>& threats) {
+    using namespace SIMD;
+    auto* a = state.current_accumulator;
+    if (a->pending && !a[-1].pending) {
+        return a->pending == 1 ? coupled_update<false>(a, output_bucket, color, threats)
+                               : coupled_update<true>(a, output_bucket, color, threats);
+    }
+    state.materialize();
+    const auto* base = color == WHITE ? a->white.data() : a->black.data();
+    const auto* opponent = color == WHITE ? a->black.data() : a->white.data();
+    const auto* head = nnue_parameters.output_weights.data() + output_bucket * 2 * LAYER1_SIZE;
+    const auto our_dot = flatten_side([&](size_t i) { return add_threats(vld1q_s16(base+i), i, threats); }, head);
+    const auto opp_dot = flatten_side([&](size_t i) { return vld1q_s16(opponent+i); }, head + LAYER1_SIZE);
+    return combine_sides(our_dot, opp_dot);
+}
+#endif
+
+int32_t flatten_threats(const NNUE_State& state, const Position& position, Color color,
+                        Bitboard victims, int output_bucket) {
+    const auto& accumulator = *state.current_accumulator;
+    const unsigned orientation = (color == BLACK ? 56 : 0)
+                                 ^ (accumulator.king_buckets[color] >= 8 ? 7 : 0);
+    const auto next_row = [&]() {
+        const Square square = poplsb(victims);
+        const auto type = get_piece_type(position.board[square]);
+        const auto row = type * N_SQUARES + (square ^ orientation);
+        return nnue_parameters.threat_weights.data() + row * LAYER1_SIZE;
+    };
+    const auto* first = next_row();
+#ifdef __ARM_NEON
+    if (!victims) return flatten_few_threats(state, color, output_bucket, ThreatRows<1>{first});
+    const auto* second = next_row();
+    if (!victims) return flatten_few_threats(state, color, output_bucket, ThreatRows<2>{first, second});
+#endif
+
+    state.materialize();
+    const auto& base = color == WHITE ? accumulator.white : accumulator.black;
+    const auto& opponent = color == WHITE ? accumulator.black : accumulator.white;
+    const auto& weights = nnue_parameters.output_weights;
+
+    // The integer bound assumes a legal side has at most 15 non-king pieces.
+#ifdef __ARM_NEON
+    constexpr int rows_already_selected = 2;
+#else
+    constexpr int rows_already_selected = 1;
+#endif
+    if (popcount(victims) + rows_already_selected > 15) return flatten(base, opponent, weights, output_bucket);
+
+    alignas(64) std::array<int16_t, LAYER1_SIZE> mover;
+#ifdef __ARM_NEON
+    for (size_t i = 0; i < LAYER1_SIZE; ++i) mover[i] = base[i] + first[i] + second[i];
+#else
+    for (size_t i = 0; i < LAYER1_SIZE; ++i) mover[i] = base[i] + first[i];
+#endif
+    while (victims) {
+        const auto* row = next_row();
+        for (size_t i = 0; i < LAYER1_SIZE; ++i) mover[i] += row[i];
+    }
+    return flatten(mover, opponent, weights, output_bucket);
+}
+#endif
+} // namespace
+
 Score NNUE_State::evaluate(const Position& position, Color color) const {
 
     const int output_bucket = (popcount(position.all_pieces) - 2) / MATERIAL_OUTPUT_BUCKET_DIVISOR;
+#ifdef ALTAIR_THREAT512
+    const Bitboard victims = position.threats & position.our_pieces & ~position.get_pieces(KING, position.side);
+    if (victims) {
+        const auto out = flatten_threats(*this, position, color, victims, output_bucket);
+        return (out + nnue_parameters.output_bias[output_bucket]) * SCALE / QAB;
+    }
+#endif
 #ifdef __ARM_NEON
     auto a = current_accumulator;
     if (a->pending && !a[-1].pending) {
@@ -196,14 +284,6 @@ Score NNUE_State::evaluate(const Position& position, Color color) const {
     }
 #endif
     materialize();
-
-
-    constexpr auto flatten = []() {
-        if constexpr (SIMD::ARCH == SIMD::Arch::AUTO ||
-                      LAYER1_SIZE % std::max<size_t>(1, SIMD::REGISTER_SIZE) != 0)
-            return screlu_flatten;
-        return screlu_flatten_simd;
-    }();
 
     const auto output = color == WHITE
                         ? flatten(current_accumulator->white, current_accumulator->black, nnue_parameters.output_weights, output_bucket)
@@ -251,10 +331,11 @@ int32_t NNUE_State::screlu_flatten_simd(const std::array<int16_t, LAYER1_SIZE> &
 
 #ifdef __ARM_FEATURE_MATMUL_INT8
     if (&weights==&nnue_parameters.output_weights && compact.valid) {
+        using namespace SIMD;
         const auto* w = compact.data.data() + output_bucket * 2 * LAYER1_SIZE;
-        const int32_t x = flatten8(our.data(), w);
-        const int32_t y = flatten8(opp.data(), w+LAYER1_SIZE);
-        return static_cast<int32_t>(uint32_t(x)+uint32_t(y))/QA;
+        const int32_t x = flatten8<4>([&](size_t i) { return vld1q_s16(our.data()+i); }, w);
+        const int32_t y = flatten8<4>([&](size_t i) { return vld1q_s16(opp.data()+i); }, w+LAYER1_SIZE);
+        return combine_sides(x, y);
     }
 #endif
 
