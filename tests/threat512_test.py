@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from king512_test import HEAD, LANES, ROOT, WIDTH, fixture as king_fixture, prepare, score
+from king512_test import HEAD, LANES, PIECES, ROOT, WIDTH, fixture as king_fixture, prepare, score
 
 
 THREATS = 5 * 64 * WIDTH
@@ -33,19 +33,39 @@ def check_packer(raw):
     assert (name, width) == ("Threat512", WIDTH)
     assert expanded == prepare(raw[:king_end])[2] + raw[king_end:]
 
-    boundary = bytearray(raw)
-    # The largest magnitude in the base feature weights and bias is 157.
-    struct.pack_into("<h", boundary, king_end, (32767 - 33 * 157) // 15)
+    boundary = bytearray(len(raw))
+    feature_bias = (HEAD - WIDTH) * 2
+    for bucket, lane, sign, bias in ((7, 0, 1, 3167), (0, 17, -1, -3168)):
+        for row in range(33):
+            weight = ((bucket * 768 + row) * WIDTH + lane) * 2
+            struct.pack_into("<h", boundary, weight, sign * 550)
+        struct.pack_into("<h", boundary, feature_bias + lane * 2, bias)
+        for row in range(16):
+            struct.pack_into("<h", boundary, king_end + (row * WIDTH + lane) * 2, sign * 800)
+    # A larger weight in another bucket must not inflate bucket 7's bound.
+    struct.pack_into("<h", boundary, 6 * 768 * WIDTH * 2, 1000)
+    # Partial sums include the bias plus any subset, even a single threat.
+    struct.pack_into("<h", boundary, feature_bias + 2, 32767)
+    struct.pack_into("<h", boundary, king_end + (WIDTH + 1) * 2, -2000)
     prepare(boundary)
-    struct.pack_into("<h", boundary, king_end, (32767 - 33 * 157) // 15 + 1)
-    bad_head = bytearray(raw)
-    struct.pack_into("<h", bad_head, HEAD * 2, 129)
-    for bad in (boundary, bad_head, raw[:-1], raw + b"\0\0"):
+
+    def reject(bad):
         try:
             prepare(bad)
         except ValueError:
-            continue
+            return
         raise AssertionError("Accepted an unsafe or malformed Threat512 network")
+
+    for offset, weight in ((king_end, 801), (king_end + 17 * 2, -801), (king_end + 2, 1)):
+        original, = struct.unpack_from("<h", boundary, offset)
+        struct.pack_into("<h", boundary, offset, weight)
+        reject(boundary)
+        struct.pack_into("<h", boundary, offset, original)
+
+    bad_head = bytearray(raw)
+    struct.pack_into("<h", bad_head, HEAD * 2, 129)
+    for bad in (bad_head, raw[:-1], raw + b"\0\0"):
+        reject(bad)
 
 
 def cases():
@@ -89,6 +109,27 @@ def cases():
         yield "position " + board + " w - - 0 1", board + " w", victims
     three_rows = "3k4/8/8/2brn3/3Q4/8/8/3K4"
     yield "position " + three_rows + " b - - 0 1", three_rows + " b", [("b", 4, 2), ("r", 4, 3), ("n", 4, 4)]
+
+
+def wrapping_fixture():
+    raw = bytearray(len(king_fixture()) + 2 * THREATS)
+    starting_pieces = "RNBQKBNRPPPPPPPP" + "." * 32 + "pppppppprnbqkbnr"
+    features = [(square, piece) for square, piece in enumerate(starting_pieces) if piece != "."]
+    features.append((20, "P"))  # e3, the destination of the e2 pawn.
+    for square, piece in features:
+        # The white king on e1 uses reflected compact bucket 3.
+        row = (3 * len(PIECES) + PIECES.index(piece)) * 64 + (square ^ 7)
+        struct.pack_into("<h", raw, 2 * row * WIDTH, 1)
+        struct.pack_into("<h", raw, 2 * (row * WIDTH + 17), -1)
+    # Adding e3 before removing e2 temporarily takes the white lanes out of
+    # range. The completed accumulator must match the fresh position exactly.
+    struct.pack_into("<h", raw, 2 * (HEAD - WIDTH), 32735)
+    struct.pack_into("<h", raw, 2 * (HEAD - WIDTH + 17), -32736)
+    struct.pack_into("<h", raw, 2 * (HEAD + 7), 31)
+    struct.pack_into("<h", raw, 2 * (HEAD + WIDTH * 8 + 7), 47)
+    before = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1"
+    after = "rnbqkbnr/pppppppp/8/8/8/4P3/PPPP1PPP/RNBQKBNR b - - 0 1"
+    return raw, [("position " + before, before, []), ("move e2e3", after, []), ("undo", before, [])]
 
 
 def run(directory, raw, positions):
@@ -136,7 +177,13 @@ def main():
         assert run(Path(directory).resolve(), wide_head, positions) == [
             score(wide_head, fen, victims) for _, fen, victims in positions
         ]
-    print(f"Threat512 passed {len(positions)} raw scores each with nonzero threats, zero threats, and a wide head, plus four rejections.")
+    wrapping, moves = wrapping_fixture()
+    with tempfile.TemporaryDirectory(prefix="threat512-wrapping-") as directory:
+        assert run(Path(directory).resolve(), wrapping, moves) == [
+            score(wrapping, fen, victims) for _, fen, victims in moves
+        ]
+    print(f"Threat512 passed {len(positions)} raw scores each with nonzero threats, zero threats, and a wide head, "
+          "three accumulator wraparound positions and six rejections.")
 
 
 if __name__ == "__main__":

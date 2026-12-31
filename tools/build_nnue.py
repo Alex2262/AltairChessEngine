@@ -26,12 +26,36 @@ def expand_quad(data, width):
     return features + rows[768] * 2 + heads + data[-2:]
 
 
+def check_threat512_accumulators(weights, bias, threat_weights):
+    width = KING512_WIDTH
+    bucket_size = 768 * width
+
+    def extremes(values, limit):
+        ordered = sorted(values)
+        return (sum(min(0, value) for value in ordered[:limit]),
+                sum(max(0, value) for value in ordered[-limit:]))
+
+    # A legal board contributes at most 32 distinct rows from one king bucket.
+    # Mirroring permutes these rows. Each threat prefix adds at most 15 distinct
+    # rows, and excluding the other signs bounds every prefix including zero.
+    # Base updates may transiently wrap, but only their completed modulo-2^16
+    # sum is consumed as a signed value.
+    for lane, lane_bias in enumerate(bias):
+        threat_lower, threat_upper = extremes(threat_weights[lane::width], THREAT512_MAX_ACTIVE)
+        for start in range(0, len(weights), bucket_size):
+            lower, upper = extremes(weights[start + lane:start + bucket_size:width], 32)
+            if lane_bias + lower + threat_lower < -32768 or lane_bias + upper + threat_upper > 32767:
+                raise ValueError('network exceeds Altair integer bounds')
+
+
 def expand_king512(data, threat_data=b''):
     words = memoryview(data).cast('h')
     head_start = (KING512_FT_ROWS + 1) * KING512_WIDTH
-    base_bound = max(map(abs, words[:head_start])) * 33
-    threat_bound = max(map(abs, memoryview(threat_data).cast('h')), default=0) * THREAT512_MAX_ACTIVE
-    if base_bound + threat_bound > 32767:
+    if threat_data:
+        bias_start = head_start - KING512_WIDTH
+        check_threat512_accumulators(words[:bias_start], words[bias_start:head_start],
+                                     memoryview(threat_data).cast('h'))
+    elif max(map(abs, words[:head_start])) * 33 > 32767:
         raise ValueError('network exceeds Altair integer bounds')
     for bucket in range(KING512_BUCKETS):
         head = words[head_start + bucket:-KING512_BUCKETS:KING512_BUCKETS]
