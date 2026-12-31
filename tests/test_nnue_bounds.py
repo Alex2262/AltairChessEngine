@@ -1,4 +1,4 @@
-"""Check the integer bounds used when embedding a Quad network."""
+"""Check the integer bounds used when embedding Dual and Quad networks."""
 from array import array
 from pathlib import Path
 import runpy
@@ -8,10 +8,10 @@ import unittest
 prepare = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'tools/build_nnue.py'))['prepare']
 
 
-def network(positive=0, negative=0, bias=0, stride=773):
+def network(positive=0, negative=0, bias=0, stride=773, width=512):
     # Pack each requested magnitude into legal signed head weights.
-    words = array('h', [0]) * (stride * 512 + 1)
-    offset = 769 * 512
+    words = array('h', [0]) * (stride * width + 1)
+    offset = 769 * width
     for sign, total in ((1, positive), (-1, negative)):
         count, remainder = divmod(total, 128)
         values = array('h', [sign * 128]) * count
@@ -49,9 +49,19 @@ class IntegerBounds(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'integer bounds'):
                 prepare(data.tobytes())
 
-    def test_dual_check_unchanged(self):
+    def test_dual_mixed_signs_and_extremes(self):
+        data = network(11520, 11520, stride=771)
+        self.assertEqual(prepare(data), ('Dual512', 512, data))
+        limit = (2**31 - 1) // 400
+        for sign, sums in [(1, (21055, 750)), (-1, (750, 21055))]:
+            with self.subTest(sign=sign):
+                bias = sign * (limit - 21055 * 255)
+                data = network(*sums, bias, stride=771, width=1024)
+                self.assertEqual(prepare(data), ('Dual1024', 1024, data))
+                with self.assertRaisesRegex(ValueError, 'integer bounds'):
+                    prepare(network(*sums, bias + sign, stride=771, width=1024))
         with self.assertRaisesRegex(ValueError, 'integer bounds'):
-            prepare(network(11520, 11520, stride=771))
+            prepare(network(17000, 17000, stride=771, width=1024))
 
 
 if __name__ == '__main__':
