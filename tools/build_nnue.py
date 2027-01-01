@@ -22,16 +22,16 @@ def prepare(data):
         name = layout + str(width)
         words = memoryview(data).cast('h')
         heads = words[769 * width:-1]
-        # Keep SIMD products and dot-product partial sums in range.
+        # A Quad SIMD lane covers at most 256 terms. The evaluator
+        # widens before reducing lanes and before the final scaling.
+        dot = sum(map(abs, heads)) * 255**2
+        scaled = (dot // 255 + abs(words[-1])) * 400
         if layout == 'Quad':
-            # Squared activations are nonnegative. The positive and negative
-            # endpoints bound every partial sum, including SIMD lanes.
-            positive = sum(weight for weight in heads if weight > 0)
-            negative = -sum(weight for weight in heads if weight < 0)
-            exceeds_output_bounds = max(positive, negative) * 255**2 >= 2**31
+            lane = (width // 2) * max(map(abs, heads)) * 255**2
+            exceeds_output_bounds = (lane >= 2**31 or dot >= 2**63 or
+                                     dot // 255 >= 2**31 or scaled >= 2**63 or
+                                     scaled // (255 * 64) >= 2**31)
         else:
-            dot = sum(map(abs, heads)) * 255**2
-            scaled = (dot // 255 + abs(words[-1])) * 400
             exceeds_output_bounds = dot >= 2**31 or scaled >= 2**31
         if (max(map(abs, words[:769 * width])) * 33 > 32767 or
                 max(map(abs, heads)) > 128 or exceeds_output_bounds):

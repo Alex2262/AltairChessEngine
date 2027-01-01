@@ -14,6 +14,12 @@
 
 #include <cstddef>
 #include <cstdlib>
+#include <type_traits>
+
+// Quad512 has up to 2048 terms. A lane of at most 256 terms fits
+// int32 (256 * 255^2 * 128), but the horizontal sum may not.
+using HeadSum = std::conditional_t<FILE_VIEWS == 2, int64_t, int32_t>;
+static_assert(FILE_VIEWS != 2 || (FEATURE_WIDTH <= 512 && QA == 255));
 
 #ifndef ALTAIR_EVALFILE
 #define ALTAIR_EVALFILE ALTAIR_SRC_DIR "ceres-net.bin"
@@ -56,7 +62,7 @@ struct alignas(64) Head8 {
 };
 const Head8 compact;
 
-inline int32_t flatten8(const int16_t* features, const int8_t* w) {
+inline HeadSum flatten8(const int16_t* features, const int8_t* w) {
     using namespace SIMD;
     int32x4_t lo = vdupq_n_s32(0), hi = lo;
     #pragma clang loop unroll_count(4)
@@ -70,7 +76,9 @@ inline int32_t flatten8(const int16_t* features, const int8_t* w) {
         lo = vusdotq_s32(lo, vuzp1q_u8(p,q), weight);
         hi = vusdotq_s32(hi, vuzp2q_u8(p,q), weight);
     }
-    return vaddvq_s32(vaddq_s32(lo,vshlq_n_s32(hi,8)));
+    const auto lanes = vaddq_s32(lo,vshlq_n_s32(hi,8));
+    if constexpr (FILE_VIEWS == 2) return vaddlvq_s32(lanes);
+    return vaddvq_s32(lanes);
 }
 } // namespace
 #endif
@@ -180,8 +188,10 @@ inline int32_t coupled_update(Accumulator<LAYER1_SIZE>* a, int output_bucket, Co
     using namespace SIMD;
     const auto& [d, s, v] = a->delta;
     const int16_t* head = nnue_parameters.output_weights.data() + output_bucket*2*LAYER1_SIZE;
-    // Accumulate all views in SIMD and reduce horizontally once per score.
+    // Each view contributes at most 256 terms per lane. Widen before
+    // combining views, keeping the multiply loops in their native widths.
     auto sum = vdupq_n_s32(0);
+    auto wide = vdupq_n_s64(0);
 #if defined(__clang__) && defined(ALTAIR_QUAD_WIDTH) && ALTAIR_QUAD_WIDTH == 64
     #pragma clang loop unroll(full)
 #endif
@@ -195,9 +205,13 @@ inline int32_t coupled_update(Accumulator<LAYER1_SIZE>* a, int output_bucket, Co
                     feature_row(d.second,view), feature_row(s.second,view),
                     Capture ? feature_row(v.second,view) : nullptr,
                     head + (~color)*LAYER1_SIZE + off);
-        sum = vaddq_s32(sum, vaddq_s32(x,y));
+        if constexpr (FILE_VIEWS == 2)
+            wide = vpadalq_s32(wide, vaddq_s32(x,y));
+        else
+            sum = vaddq_s32(sum, vaddq_s32(x,y));
     }
     a->pending = 0;
+    if constexpr (FILE_VIEWS == 2) return vaddvq_s64(wide)/QA;
     return vaddvq_s32(sum)/QA;
 }
 }
@@ -260,7 +274,7 @@ int32_t NNUE_State::screlu_flatten(const std::array<int16_t, LAYER1_SIZE> &our,
                                    const std::array<int16_t, LAYER1_SIZE> &opp,
                                    const std::array<int16_t, LAYER1_SIZE * 2 * MATERIAL_OUTPUT_BUCKETS> &weights,
                                    int output_bucket) {
-    int32_t sum = 0;
+    HeadSum sum = 0;
 
     const int offset_1 = output_bucket * 2 * LAYER1_SIZE;
     const int offset_2 = offset_1 + LAYER1_SIZE;
@@ -281,14 +295,14 @@ int32_t NNUE_State::screlu_flatten_simd(const std::array<int16_t, LAYER1_SIZE> &
 #ifdef __ARM_FEATURE_MATMUL_INT8
     if (&weights==&nnue_parameters.output_weights && compact.valid) {
         const auto* w = compact.data.data() + output_bucket * 2 * LAYER1_SIZE;
-        const int32_t x = flatten8(our.data(), w);
-        const int32_t y = flatten8(opp.data(), w+LAYER1_SIZE);
+        const auto x = flatten8(our.data(), w);
+        const auto y = flatten8(opp.data(), w+LAYER1_SIZE);
+        if constexpr (FILE_VIEWS == 2) return (x+y)/QA;
         return static_cast<int32_t>(uint32_t(x)+uint32_t(y))/QA;
     }
 #endif
 
 #ifdef __ARM_NEON
-    // Exact mod-2^16 products and mod-2^32 reduction, matching the source.
     // Fuse the widening multiply into four independent accumulation chains.
     using namespace SIMD;
     const int16_t* w = weights.data() + output_bucket * 2 * LAYER1_SIZE;
@@ -307,6 +321,8 @@ int32_t NNUE_State::screlu_flatten_simd(const std::array<int16_t, LAYER1_SIZE> &
         c = vmlal_s16(c, vget_low_s16(y), vget_low_s16(yw));
         d = vmlal_high_s16(d, y, yw);
     }
+    if constexpr (FILE_VIEWS == 2)
+        return (vaddlvq_s32(vaddq_s32(a,b)) + vaddlvq_s32(vaddq_s32(c,d))) / QA;
     return vaddvq_s32(vaddq_s32(vaddq_s32(a,b),vaddq_s32(c,d))) / QA;
 #else
     auto sum = SIMD::vec_int32_zero();
@@ -335,6 +351,15 @@ int32_t NNUE_State::screlu_flatten_simd(const std::array<int16_t, LAYER1_SIZE> &
 
     }
 
+    if constexpr (FILE_VIEWS == 2) {
+        // AVX2 has 8 lanes and AVX512 has 16. Sign extend each lane
+        // before summing, and truncate only once after the full dot.
+        std::array<int32_t, sizeof(sum) / sizeof(int32_t)> lanes;
+        std::memcpy(lanes.data(), &sum, sizeof(sum));
+        int64_t total = 0;
+        for (auto lane : lanes) total += lane;
+        return total / QA;
+    }
     return SIMD::vec_int32_hadd(sum) / QA;
 #endif
 }

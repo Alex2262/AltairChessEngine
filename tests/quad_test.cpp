@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -29,11 +30,12 @@ void check(bool ok, const std::string& message) {
 
 class Reference {
     std::vector<int16_t> raw;
+    int wide_sign;
 
 public:
     int positions = 0;
 
-    explicit Reference(const char* path) : raw(773 * width + 1) {
+    Reference(const char* path, int wide_sign) : raw(773 * width + 1), wide_sign(wide_sign) {
         std::ifstream file(path, std::ios::binary);
         file.read(reinterpret_cast<char*>(raw.data()), raw.size() * sizeof(int16_t));
         check(file && file.peek() == EOF, "incorrect compact weight file");
@@ -73,7 +75,23 @@ public:
         }
 
         for (int turn = 0; turn < 2; ++turn) {
-            const auto score = (total[turn] / 255 + raw.back()) * 400 / (255 * 64);
+            if (wide_sign > 0)
+                check(total[turn] > std::numeric_limits<int32_t>::max(), "fixture missed positive overflow");
+            if (wide_sign < 0)
+                check(total[turn] < std::numeric_limits<int32_t>::min(), "fixture missed negative overflow");
+
+            const auto dot_over_qa = total[turn] / 255;
+            const auto& our = turn == WHITE ? acc.white : acc.black;
+            const auto& opp = turn == WHITE ? acc.black : acc.white;
+            if (NNUE_State::screlu_flatten(our, opp, nnue_parameters.output_weights, 0) != dot_over_qa)
+                throw std::runtime_error("incorrect scalar dot product at visit " + std::to_string(positions));
+            if constexpr (SIMD::ARCH != SIMD::Arch::AUTO &&
+                          LAYER1_SIZE % std::max<size_t>(1, SIMD::REGISTER_SIZE) == 0) {
+                if (NNUE_State::screlu_flatten_simd(our, opp, nnue_parameters.output_weights, 0) != dot_over_qa)
+                    throw std::runtime_error("incorrect SIMD dot product at visit " + std::to_string(positions));
+            }
+
+            const auto score = (dot_over_qa + raw.back()) * 400 / (255 * 64);
             if (net.evaluate(p, Color(turn)) != score || (p.side == turn && first != score))
                 throw std::runtime_error("incorrect score at visit " + std::to_string(positions));
         }
@@ -140,8 +158,8 @@ void exercise(Reference& ref) {
 } // namespace
 
 int main(int argc, char** argv) try {
-    check(argc == 2, "expected compact weight path");
-    Reference ref(argv[1]);
+    check(argc == 3, "expected compact weight path and overflow sign");
+    Reference ref(argv[1], std::stoi(argv[2]));
     exercise(ref);
     check(ref.positions == 336, "missing checks");
     std::cout << ref.positions << " positions passed, both movers and all " << 4 * width << " lanes.\n";

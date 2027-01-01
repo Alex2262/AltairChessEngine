@@ -25,39 +25,36 @@ def network(positive=0, negative=0, bias=0, stride=773):
 
 class IntegerBounds(unittest.TestCase):
     def test_mixed_signs(self):
-        # Adding both magnitudes gives 2,350,080,000. Since activations are
-        # nonnegative, either extreme has magnitude at most 1,175,040,000.
-        data = network(11520, 11520)
+        # Adding both magnitudes gives 2,340,900,000. Since activations are
+        # nonnegative, either extreme has magnitude at most 1,170,450,000.
+        data = network(18000, 18000)
         self.assertEqual(prepare(data), ('Quad512', 512, data))
 
-    def test_signed_dot_bound(self):
-        limit = (2**31 - 1) // 255**2
-        for positive, negative, bias in [(limit, 17000, 32767), (17000, limit, -32768)]:
+    def test_maximum_signed_quad_dot_products(self):
+        limit = 4 * 512 * 128
+        for positive, negative, bias in [(limit, 0, 32767), (0, limit, -32768)]:
             with self.subTest(positive=positive, negative=negative):
                 data = network(positive, negative, bias)
                 self.assertEqual(prepare(data), ('Quad512', 512, data))
-                with self.assertRaisesRegex(ValueError, 'integer bounds'):
-                    prepare(network(positive + (bias > 0), negative + (bias < 0), bias))
-
-    def test_scaled_score_uses_wide_intermediate(self):
-        # Either endpoint can exceed the old int32 bound before division.
-        for bias in (32767, -32768):
-            with self.subTest(bias=bias):
-                data = network(22000, 22000, bias)
-                self.assertEqual(prepare(data), ('Quad512', 512, data))
 
     def test_other_guards(self):
-        for index, value in [(0, 993), (-2, -129)]:
+        for index, value in [(0, 993), (768 * 512, -993), (-2, -129), (-2, 129)]:
             data = array('h', [0]) * (773 * 512 + 1)
             data[index] = value
             with self.assertRaisesRegex(ValueError, 'integer bounds'):
                 prepare(data.tobytes())
 
     def test_dual_check_unchanged(self):
+        bias = 32767
+        limit = ((2**31 - 1) // 400 - bias) // 255
+        data = network(limit, bias=bias, stride=771)
+        self.assertEqual(prepare(data), ('Dual512', 512, data))
+        with self.assertRaisesRegex(ValueError, 'integer bounds'):
+            prepare(network(limit + 1, bias=bias, stride=771))
         with self.assertRaisesRegex(ValueError, 'integer bounds'):
             prepare(network(11520, 11520, stride=771))
         with self.assertRaisesRegex(ValueError, 'integer bounds'):
-            prepare(network(22000, stride=771))
+            prepare(network(4 * 512 * 128 // 2, stride=771))
 
 
 if __name__ == '__main__':
