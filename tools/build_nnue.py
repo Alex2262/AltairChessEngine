@@ -1,5 +1,6 @@
 """Embed the OpenBench network for this build in a private build directory."""
 import hashlib
+import math
 import os
 from pathlib import Path
 import re
@@ -7,11 +8,20 @@ import sys
 
 
 CERES_BYTES = 2 * (3857 * 1024 + 8)
+FP32_MAGIC = b'ALTQF32\0'
+FP32_BYTES = len(FP32_MAGIC) + 4 * (773 * 512 + 1)
 
 
 def prepare(data):
     if sys.byteorder != 'little':
         raise ValueError('Altair networks require a little-endian host')
+    if data.startswith(FP32_MAGIC):
+        if len(data) != FP32_BYTES:
+            raise ValueError('wrong Quad512FP32 file size')
+        payload = data[len(FP32_MAGIC):]
+        if any(not math.isfinite(x) or abs(x) > 2 for x in memoryview(payload).cast('f')):
+            raise ValueError('Quad512FP32 parameters must be finite and within [-2, 2]')
+        return 'Quad512FP32', 512, payload
     if len(data) in (CERES_BYTES, CERES_BYTES + 48):
         return 'Ceres1024', None, data
 
@@ -59,6 +69,8 @@ def main():
     if width:
         kind = 'QUAD' if name.startswith('Quad') else 'DUAL'
         defines.append(f'#define ALTAIR_{kind}_WIDTH {width}')
+        if name == 'Quad512FP32':
+            defines.append('#define ALTAIR_QUAD_FP32 1')
     (folder / 'network.h').write_text('\n'.join(defines) + '\n', encoding='ascii')
 
 

@@ -63,22 +63,33 @@ inline constexpr int KING_BUCKET_MAP[64] = {
 #endif
 };
 
+#ifdef ALTAIR_QUAD_FP32
+// Keep the trained weights verbatim. Wider incremental sums avoid drift
+// when the same position is reached through different move sequences.
+static_assert(FILE_VIEWS == 2 && FEATURE_WIDTH == 512 && sizeof(float) == 4);
+using NetWeight = float;
+using NetSum = double;
+#else
+using NetWeight = int16_t;
+using NetSum = int16_t;
+#endif
+
 struct alignas(64) NNUE_Params {
-    std::array<int16_t, KING_INPUT_BUCKETS * INPUT_SIZE * FEATURE_WIDTH> feature_weights;
-    std::array<int16_t, FEATURE_WIDTH> feature_bias;
-    std::array<int16_t, LAYER1_SIZE * 2 * MATERIAL_OUTPUT_BUCKETS> output_weights;
-    std::array<int16_t, MATERIAL_OUTPUT_BUCKETS> output_bias;
+    std::array<NetWeight, KING_INPUT_BUCKETS * INPUT_SIZE * FEATURE_WIDTH> feature_weights;
+    std::array<NetWeight, FEATURE_WIDTH> feature_bias;
+    std::array<NetWeight, LAYER1_SIZE * 2 * MATERIAL_OUTPUT_BUCKETS> output_weights;
+    std::array<NetWeight, MATERIAL_OUTPUT_BUCKETS> output_bias;
 };
 
 extern const NNUE_Params nnue_parameters;
 
 // The low three bits of a row index encode the file. Reflect before
 // multiplying by the stride, including for widths that are not powers of two.
-inline const int16_t* feature_row(size_t index, size_t view) {
+inline const NetWeight* feature_row(size_t index, size_t view) {
     return nnue_parameters.feature_weights.data() + (index ^ (7 * view)) * FEATURE_WIDTH;
 }
 
-inline void init_features(std::array<int16_t, LAYER1_SIZE>& dst) {
+inline void init_features(std::array<NetSum, LAYER1_SIZE>& dst) {
     for (size_t view = 0; view < FILE_VIEWS; ++view)
         std::copy_n(nnue_parameters.feature_bias.data(), FEATURE_WIDTH, dst.data() + view * FEATURE_WIDTH);
 }
@@ -95,8 +106,8 @@ struct alignas(64) Accumulator {
     std::array<std::pair<size_t,size_t>,3> delta;
     unsigned pending = 0;
 
-    alignas(64) std::array<int16_t, hidden_size> white;
-    std::array<int16_t, hidden_size> black;
+    alignas(64) std::array<NetSum, hidden_size> white;
+    std::array<NetSum, hidden_size> black;
 
     inline void init() {
         init_features(white);
@@ -121,15 +132,14 @@ public:
     Accumulator<LAYER1_SIZE> *current_accumulator{};
 
 
-    // Each lane is assigned exactly once. The narrowed result preserves
-    // the low 16 bits of the original sequence of non-saturating updates.
+    // Integer lanes promote to int, floating lanes to double.
     template <bool Capture>
-    static inline void update_vec(int16_t* __restrict dst, const int16_t* __restrict src,
-                                  const int16_t* add, const int16_t* sub, const int16_t* victim) {
+    static inline void update_vec(NetSum* __restrict dst, const NetSum* __restrict src,
+                                  const NetWeight* add, const NetWeight* sub, const NetWeight* victim) {
         for (size_t i = 0; i < FEATURE_WIDTH; ++i) {
-            int v = src[i] + add[i] - sub[i];
+            auto v = src[i] + add[i] - sub[i];
             if constexpr (Capture) v -= victim[i];
-            dst[i] = static_cast<int16_t>(v);
+            dst[i] = static_cast<NetSum>(v);
         }
     }
 
@@ -161,7 +171,7 @@ public:
 
     // A private refresh cache per side and king region, populated on first use.
     struct alignas(64) Refresh {
-        std::array<int16_t,LAYER1_SIZE> values{};
+        std::array<NetSum,LAYER1_SIZE> values{};
         uint64_t old[12]{};
         bool ready=false;
     };
@@ -175,6 +185,7 @@ public:
 
     std::pair<size_t, size_t> get_feature_indices(Piece piece, Square sq);
 
+#ifndef ALTAIR_QUAD_FP32
     static int32_t screlu_flatten(const std::array<int16_t, LAYER1_SIZE> &our,
                                   const std::array<int16_t, LAYER1_SIZE> &opp,
                                   const std::array<int16_t, LAYER1_SIZE * 2 * MATERIAL_OUTPUT_BUCKETS> &weights,
@@ -185,6 +196,7 @@ public:
                                        const std::array<int16_t, LAYER1_SIZE * 2 * MATERIAL_OUTPUT_BUCKETS> &weights,
                                        int output_bucket);
 
+#endif
     void reset_nnue(const Position& position);
 
     template <bool Activate>
@@ -206,7 +218,7 @@ public:
     }
 
     template <bool Activate>
-    static inline void change_row(std::array<int16_t, LAYER1_SIZE>& input, size_t index) {
+    static inline void change_row(std::array<NetSum, LAYER1_SIZE>& input, size_t index) {
         for (size_t view = 0; view < FILE_VIEWS; ++view) {
             auto* dst = input.data() + view * FEATURE_WIDTH;
             const auto* row = feature_row(index, view);
