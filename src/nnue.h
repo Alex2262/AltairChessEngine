@@ -79,8 +79,12 @@ inline const int16_t* feature_row(size_t index, size_t view) {
 }
 
 inline void init_features(std::array<int16_t, LAYER1_SIZE>& dst) {
+#ifdef ALTAIR_QUAD_Q12
+    dst.fill(0);  // Keep raw sums for refresh and incremental updates.
+#else
     for (size_t view = 0; view < FILE_VIEWS; ++view)
         std::copy_n(nnue_parameters.feature_bias.data(), FEATURE_WIDTH, dst.data() + view * FEATURE_WIDTH);
+#endif
 }
 
 template <size_t hidden_size>

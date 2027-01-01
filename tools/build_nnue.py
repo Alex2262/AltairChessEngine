@@ -1,4 +1,5 @@
 """Embed the OpenBench network for this build in a private build directory."""
+from array import array
 import hashlib
 import os
 from pathlib import Path
@@ -7,6 +8,9 @@ import sys
 
 
 CERES_BYTES = 2 * (3857 * 1024 + 8)
+Q12_MAGIC = b'ALQ64Q12'
+Q12_TABLE_END = len(Q12_MAGIC) + 768 * 64
+Q12_BYTES = Q12_TABLE_END + 2 * (64 + 4 * 64 + 1 + 64)
 
 
 def prepare(data):
@@ -14,6 +18,16 @@ def prepare(data):
         raise ValueError('Altair networks require a little-endian host')
     if len(data) in (CERES_BYTES, CERES_BYTES + 48):
         return 'Ceres1024', None, data
+    if len(data) == Q12_BYTES:
+        if not data.startswith(Q12_MAGIC):
+            raise ValueError('invalid Quad64Q12 magic')
+        tail = memoryview(data)[Q12_TABLE_END:].cast('h')
+        # Bias is added in int32 after scaling. The 256 clipped head terms
+        # total at most 256 * 128 * 255**2, even with identical signs.
+        if min(tail[-64:]) <= 0 or max(map(abs, tail[64:320])) > 128:
+            raise ValueError('network exceeds Quad64Q12 integer bounds')
+        rows = memoryview(data)[len(Q12_MAGIC):Q12_TABLE_END].cast('b')
+        return 'Quad64Q12', 64, array('h', rows).tobytes() + tail[:-64].tobytes()
 
     for layout, stride, maximum in [('Dual', 771, 1024), ('Quad', 773, 512)]:
         width, remainder = divmod(len(data) - 2, stride * 2)
@@ -59,6 +73,9 @@ def main():
     if width:
         kind = 'QUAD' if name.startswith('Quad') else 'DUAL'
         defines.append(f'#define ALTAIR_{kind}_WIDTH {width}')
+    if name == 'Quad64Q12':
+        scales = memoryview(raw).cast('h')[-width:]
+        defines.append('#define ALTAIR_QUAD_Q12 ' + ','.join(map(str, scales)))
     (folder / 'network.h').write_text('\n'.join(defines) + '\n', encoding='ascii')
 
 

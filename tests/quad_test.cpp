@@ -2,6 +2,7 @@
 #include "position.h"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <iostream>
@@ -30,6 +31,9 @@ void check(bool ok, const std::string& message) {
 
 class Reference {
     std::vector<int16_t> raw;
+#ifdef ALTAIR_QUAD_Q12
+    std::array<int16_t, width> scales;
+#endif
     int wide_sign;
 
 public:
@@ -37,7 +41,16 @@ public:
 
     Reference(const char* path, int wide_sign) : raw(773 * width + 1), wide_sign(wide_sign) {
         std::ifstream file(path, std::ios::binary);
+#ifdef ALTAIR_QUAD_Q12
+        file.seekg(8);
+        std::vector<int8_t> rows(768 * width);
+        file.read(reinterpret_cast<char*>(rows.data()), rows.size());
+        std::copy(rows.begin(), rows.end(), raw.begin());
+        file.read(reinterpret_cast<char*>(raw.data() + rows.size()), (raw.size() - rows.size()) * sizeof(int16_t));
+        file.read(reinterpret_cast<char*>(scales.data()), width * sizeof(int16_t));
+#else
         file.read(reinterpret_cast<char*>(raw.data()), raw.size() * sizeof(int16_t));
+#endif
         check(file && file.peek() == EOF, "incorrect compact weight file");
     }
 
@@ -50,8 +63,10 @@ public:
         int64_t total[2] = {};
         for (int color = 0; color < 2; ++color) {
             for (int mirror = 0; mirror < 2; ++mirror) {
-                std::array<int32_t, width> sums;
+                std::array<int32_t, width> sums{};
+#ifndef ALTAIR_QUAD_Q12
                 std::copy_n(raw.data() + 768 * width, width, sums.data());
+#endif
                 for (int sq = 0; sq < 64; ++sq) {
                     if (p.board[sq] == EMPTY) continue;
                     const int piece = (p.board[sq] + 6 * color) % 12;
@@ -64,6 +79,9 @@ public:
                 for (size_t i = 0; i < width; ++i) {
                     if (lanes[mirror * width + i] != sums[i])
                         throw std::runtime_error("incorrect accumulator at visit " + std::to_string(positions));
+#ifdef ALTAIR_QUAD_Q12
+                    sums[i] = int(std::floor(sums[i] * (scales[i] / 4096.0) + 0.5)) + raw[768 * width + i];
+#endif
                     const int64_t x = std::clamp(sums[i], 0, 255);
                     for (int turn = 0; turn < 2; ++turn) {
                         // Compact file order is mover, opponent, mirrored mover, mirrored opponent.

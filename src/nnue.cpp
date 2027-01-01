@@ -47,7 +47,7 @@ const NNUE_Params nnue_parameters = [] {
     return p;
 }();
 
-#ifdef __ARM_FEATURE_MATMUL_INT8
+#if defined(__ARM_FEATURE_MATMUL_INT8) && !defined(ALTAIR_QUAD_Q12)
 namespace {
 struct alignas(64) Head8 {
     bool valid = QA == 255 && CRELU_MIN == 0 && LAYER1_SIZE % 16 == 0;
@@ -120,7 +120,7 @@ void NNUE_State::reset_side(const Position& position, Color color) {
 
 
 
-#ifdef __ARM_NEON
+#if defined(__ARM_NEON) && !defined(ALTAIR_QUAD_Q12)
 namespace {
 template <bool Capture>
 inline auto coupled_side(int16_t* __restrict dst, const int16_t* parent,
@@ -229,7 +229,7 @@ Score NNUE_State::evaluate(const Position& position, Color color) const {
 
     const int output_bucket = MATERIAL_OUTPUT_BUCKETS == 1 ? 0 :
         (popcount(position.all_pieces) - 2) / MATERIAL_OUTPUT_BUCKET_DIVISOR;
-#ifdef __ARM_NEON
+#if defined(__ARM_NEON) && !defined(ALTAIR_QUAD_Q12)
     auto a = current_accumulator;
     if (a->pending && !a[-1].pending) {
         const auto out = a->pending == 1
@@ -279,10 +279,27 @@ int32_t NNUE_State::screlu_flatten(const std::array<int16_t, LAYER1_SIZE> &our,
     const int offset_1 = output_bucket * 2 * LAYER1_SIZE;
     const int offset_2 = offset_1 + LAYER1_SIZE;
 
+#ifdef ALTAIR_QUAD_Q12
+    static_assert(FEATURE_WIDTH == 64 && FILE_VIEWS == 2);
+    static constexpr int16_t scales[] = {ALTAIR_QUAD_Q12};
+    static_assert(std::size(scales) == FEATURE_WIDTH);
+    // C++20 signed right shift rounds toward negative infinity. Even for
+    // 64 occupied squares, 64 * 128 * 32767 + 2048 fits in int32.
+    auto activate = [](int16_t raw, size_t lane) {
+        const int32_t scaled = (int32_t(raw) * scales[lane] + 2048) >> 12;
+        const int32_t x = std::clamp<int32_t>(scaled + nnue_parameters.feature_bias[lane], 0, QA);
+        return x * x;
+    };
+    for (size_t i = 0; i < LAYER1_SIZE; ++i) {
+        sum += activate(our[i], i % FEATURE_WIDTH) * weights[offset_1 + i];
+        sum += activate(opp[i], i % FEATURE_WIDTH) * weights[offset_2 + i];
+    }
+#else
     for (size_t i = 0; i < LAYER1_SIZE; i++) {
         sum += screlu(our[i]) * weights[offset_1 + i];
         sum += screlu(opp[i]) * weights[offset_2 + i];
     }
+#endif
 
     return sum / QA;
 }
@@ -292,6 +309,9 @@ int32_t NNUE_State::screlu_flatten_simd(const std::array<int16_t, LAYER1_SIZE> &
                                         const std::array<int16_t, LAYER1_SIZE * 2 * MATERIAL_OUTPUT_BUCKETS> &weights,
                                         int output_bucket) {
 
+#ifdef ALTAIR_QUAD_Q12
+    return screlu_flatten(our, opp, weights, output_bucket);
+#else
 #ifdef __ARM_FEATURE_MATMUL_INT8
     if (&weights==&nnue_parameters.output_weights && compact.valid) {
         const auto* w = compact.data.data() + output_bucket * 2 * LAYER1_SIZE;
@@ -361,6 +381,7 @@ int32_t NNUE_State::screlu_flatten_simd(const std::array<int16_t, LAYER1_SIZE> &
         return total / QA;
     }
     return SIMD::vec_int32_hadd(sum) / QA;
+#endif
 #endif
 }
 
