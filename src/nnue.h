@@ -69,6 +69,10 @@ inline constexpr int KING_BUCKET_MAP[64] = {
 static_assert(FILE_VIEWS == 2 && FEATURE_WIDTH == 512 && sizeof(float) == 4);
 using NetWeight = float;
 using NetSum = double;
+#elif defined(ALTAIR_QUAD_Q16)
+static_assert(FILE_VIEWS == 2 && FEATURE_WIDTH == 512 && MATERIAL_OUTPUT_BUCKETS == 1);
+using NetWeight = int32_t;
+using NetSum = int32_t;
 #else
 using NetWeight = int16_t;
 using NetSum = int16_t;
@@ -185,7 +189,7 @@ public:
 
     std::pair<size_t, size_t> get_feature_indices(Piece piece, Square sq);
 
-#ifndef ALTAIR_QUAD_FP32
+#if !defined(ALTAIR_QUAD_FP32) && !defined(ALTAIR_QUAD_Q16)
     static int32_t screlu_flatten(const std::array<int16_t, LAYER1_SIZE> &our,
                                   const std::array<int16_t, LAYER1_SIZE> &opp,
                                   const std::array<int16_t, LAYER1_SIZE * 2 * MATERIAL_OUTPUT_BUCKETS> &weights,

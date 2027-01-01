@@ -10,11 +10,20 @@ import sys
 CERES_BYTES = 2 * (3857 * 1024 + 8)
 FP32_MAGIC = b'ALTQF32\0'
 FP32_BYTES = len(FP32_MAGIC) + 4 * (773 * 512 + 1)
+Q16_MAGIC = b'ALTQQ16\0'
+Q16_BYTES = len(Q16_MAGIC) + 4 * (773 * 512 + 1)
 
 
 def prepare(data):
     if sys.byteorder != 'little':
         raise ValueError('Altair networks require a little-endian host')
+    if data.startswith(Q16_MAGIC):
+        if len(data) != Q16_BYTES:
+            raise ValueError('wrong Quad512Q16 file size')
+        payload = data[len(Q16_MAGIC):]
+        if any(abs(x) > 2 * 65536 for x in memoryview(payload).cast('i')):
+            raise ValueError('Quad512Q16 parameters must be within [-2, 2]')
+        return 'Quad512Q16', 512, payload
     if data.startswith(FP32_MAGIC):
         if len(data) != FP32_BYTES:
             raise ValueError('wrong Quad512FP32 file size')
@@ -71,6 +80,8 @@ def main():
         defines.append(f'#define ALTAIR_{kind}_WIDTH {width}')
         if name == 'Quad512FP32':
             defines.append('#define ALTAIR_QUAD_FP32 1')
+        if name == 'Quad512Q16':
+            defines.append('#define ALTAIR_QUAD_Q16 1')
     (folder / 'network.h').write_text('\n'.join(defines) + '\n', encoding='ascii')
 
 

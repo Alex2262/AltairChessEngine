@@ -47,7 +47,7 @@ const NNUE_Params nnue_parameters = [] {
     return p;
 }();
 
-#if defined(__ARM_FEATURE_MATMUL_INT8) && !defined(ALTAIR_QUAD_FP32)
+#if defined(__ARM_FEATURE_MATMUL_INT8) && !defined(ALTAIR_QUAD_FP32) && !defined(ALTAIR_QUAD_Q16)
 namespace {
 struct alignas(64) Head8 {
     bool valid = QA == 255 && CRELU_MIN == 0 && LAYER1_SIZE % 16 == 0;
@@ -120,7 +120,27 @@ void NNUE_State::reset_side(const Position& position, Color color) {
 
 
 
-#ifdef ALTAIR_QUAD_FP32
+#ifdef ALTAIR_QUAD_Q16
+Score NNUE_State::evaluate(const Position&, Color color) const {
+    constexpr int32_t one = 1 << 16;
+    constexpr int64_t unit = int64_t{one} * one * one;
+    materialize();
+    const auto& us = color == WHITE ? current_accumulator->white : current_accumulator->black;
+    const auto& them = color == WHITE ? current_accumulator->black : current_accumulator->white;
+    const auto& w = nnue_parameters.output_weights;
+    // Parameters are bounded by 2 * one. The 2048 products sum to
+    // at most 2^60 in magnitude, plus at most 2^49 for the bias.
+    int64_t dot = int64_t{nnue_parameters.output_bias[0]} * one * one;
+    for (size_t i = 0; i < LAYER1_SIZE; ++i) {
+        const int64_t x = std::clamp(us[i], int32_t{0}, one);
+        const int64_t y = std::clamp(them[i], int32_t{0}, one);
+        dot += x * x * w[i] + y * y * w[LAYER1_SIZE + i];
+    }
+    // Multiplying the entire dot by 400 can overflow. Quotient and
+    // signed remainder preserve truncation toward zero for both signs.
+    return static_cast<Score>((dot / unit) * SCALE + (dot % unit) * SCALE / unit);
+}
+#elif defined(ALTAIR_QUAD_FP32)
 // Keep the same reduction order across hosts. The engine score is the
 // only integer conversion in this path, after the entire floating dot.
 #if defined(__GNUC__) && !defined(__clang__)
@@ -284,7 +304,7 @@ Score NNUE_State::evaluate(const Position& position, Color color) const {
     return scale_output(output, nnue_parameters.output_bias[output_bucket]);
 }
 
-#endif // ALTAIR_QUAD_FP32
+#endif // evaluator format
 
 std::pair<size_t, size_t> NNUE_State::get_feature_indices(Piece piece, Square sq) {
     constexpr size_t color_offset = 384;
@@ -301,7 +321,7 @@ std::pair<size_t, size_t> NNUE_State::get_feature_indices(Piece piece, Square sq
     return {white_idx, black_idx};
 }
 
-#ifndef ALTAIR_QUAD_FP32
+#if !defined(ALTAIR_QUAD_FP32) && !defined(ALTAIR_QUAD_Q16)
 int32_t NNUE_State::screlu_flatten(const std::array<int16_t, LAYER1_SIZE> &our,
                                    const std::array<int16_t, LAYER1_SIZE> &opp,
                                    const std::array<int16_t, LAYER1_SIZE * 2 * MATERIAL_OUTPUT_BUCKETS> &weights,
@@ -396,7 +416,7 @@ int32_t NNUE_State::screlu_flatten_simd(const std::array<int16_t, LAYER1_SIZE> &
 #endif
 }
 
-#endif // !ALTAIR_QUAD_FP32
+#endif // int16 evaluator
 
 void NNUE_State::reset_nnue(const Position& position) {
     accumulator_stack.clear();
