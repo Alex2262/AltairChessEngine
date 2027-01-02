@@ -18,7 +18,11 @@ constexpr size_t width = LAYER1_SIZE / 2;
 static_assert(MATERIAL_OUTPUT_BUCKETS == 1 && KING_INPUT_BUCKETS == 1);
 #ifdef ALTAIR_QUAD_WIDTH
 static_assert(width == ALTAIR_QUAD_WIDTH && FILE_VIEWS == 2);
+#ifdef ALTAIR_QUAD_BYTE_FEATURES
+static_assert(sizeof(NNUE_Params::feature_weights) == 768 * width);
+#else
 static_assert(sizeof(NNUE_Params::feature_weights) == 768 * width * sizeof(int16_t));
+#endif
 #else
 static_assert(LAYER1_SIZE == ALTAIR_DUAL_WIDTH && FILE_VIEWS == 1);
 static_assert(sizeof(NNUE_Params::feature_weights) == 1536 * width * sizeof(int16_t));
@@ -30,15 +34,32 @@ void check(bool ok, const std::string& message) {
 
 class Reference {
     std::vector<int16_t> raw;
+    std::array<size_t, width> original_channel;
     int wide_sign;
 
 public:
     int positions = 0;
 
-    Reference(const char* path, int wide_sign) : raw(773 * width + 1), wide_sign(wide_sign) {
+    Reference(const char* path, int wide_sign, const char* order)
+        : raw(773 * width + 1), wide_sign(wide_sign) {
         std::ifstream file(path, std::ios::binary);
         file.read(reinterpret_cast<char*>(raw.data()), raw.size() * sizeof(int16_t));
         check(file && file.peek() == EOF, "incorrect compact weight file");
+#ifdef ALTAIR_QUAD_MIXED_FEATURES
+        check(order != nullptr, "expected original channel order for the mixed fixture");
+        std::istringstream channels(order);
+        std::array<bool, width> seen{};
+        for (auto& channel : original_channel) {
+            check(bool(channels >> channel) && channel < width && !seen[channel],
+                  "invalid fixture channel permutation");
+            seen[channel] = true;
+        }
+        std::string extra;
+        check(!(channels >> extra), "extra entries in fixture channel permutation");
+#else
+        check(order == nullptr, "unexpected channel permutation for a uniform fixture");
+        for (size_t i = 0; i < width; ++i) original_channel[i] = i;
+#endif
     }
 
     void verify(Position& p) {
@@ -62,13 +83,14 @@ public:
                 }
                 const auto& lanes = color ? acc.black : acc.white;
                 for (size_t i = 0; i < width; ++i) {
-                    if (lanes[mirror * width + i] != sums[i])
+                    const size_t original = original_channel[i];
+                    if (lanes[mirror * width + i] != sums[original])
                         throw std::runtime_error("incorrect accumulator at visit " + std::to_string(positions));
-                    const int64_t x = std::clamp(sums[i], 0, 255);
+                    const int64_t x = std::clamp(sums[original], 0, 255);
                     for (int turn = 0; turn < 2; ++turn) {
                         // Compact file order is mover, opponent, mirrored mover, mirrored opponent.
                         const int head = 2 * mirror + (turn != color);
-                        total[turn] += x * x * raw[(769 + head) * width + i];
+                        total[turn] += x * x * raw[(769 + head) * width + original];
                     }
                 }
             }
@@ -99,6 +121,16 @@ public:
     }
 };
 
+void verify_refresh(Position& p) {
+    auto& net = p.nnue_state;
+    const auto white = net.current_accumulator->white;
+    const auto black = net.current_accumulator->black;
+    net.reset_side(p, WHITE);
+    net.reset_side(p, BLACK);
+    check(net.current_accumulator->white == white && net.current_accumulator->black == black,
+          "incorrect refreshed accumulator");
+}
+
 void exercise(Reference& ref) {
     auto position = std::make_unique<Position>();
     auto& p = *position;
@@ -109,6 +141,7 @@ void exercise(Reference& ref) {
             auto clock = p.set_fen(fen).fifty_move_counter;
             const auto hash = p.hash_key;
             ref.verify(p);
+            if (mode == 0) verify_refresh(p);
 
             std::istringstream sequence(moves);
             std::vector<Move> played;
@@ -126,6 +159,7 @@ void exercise(Reference& ref) {
                     played.push_back(move);
                 }
                 if (mode != 2) ref.verify(p);
+                if (mode == 0) verify_refresh(p);
             }
             ref.verify(p);
             while (!played.empty()) {
@@ -158,8 +192,8 @@ void exercise(Reference& ref) {
 } // namespace
 
 int main(int argc, char** argv) try {
-    check(argc == 3, "expected compact weight path and overflow sign");
-    Reference ref(argv[1], std::stoi(argv[2]));
+    check(argc == 3 || argc == 4, "expected compact weight path, overflow sign, and optional channel order");
+    Reference ref(argv[1], std::stoi(argv[2]), argc == 4 ? argv[3] : nullptr);
     exercise(ref);
     check(ref.positions == 336, "missing checks");
     std::cout << ref.positions << " positions passed, both movers and all " << 4 * width << " lanes.\n";

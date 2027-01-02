@@ -7,6 +7,42 @@ import sys
 
 
 CERES_BYTES = 2 * (3857 * 1024 + 8)
+MIXED_STEP1_LANES = 256
+
+
+def pack_mixed_quad512(words):
+    """Pack compatible columns in two stable, contiguous groups."""
+    width = 512
+    feature_end = 768 * width
+    fine_only, coarse_only, either = [], [], []
+    for channel in range(width):
+        column = words[channel:feature_end:width]
+        fine = all(-128 <= x <= 127 for x in column)
+        coarse = all(-384 <= x <= 381 and x % 3 == 0 for x in column)
+        if not fine and not coarse:
+            return None
+        if fine and coarse:
+            either.append(channel)
+        elif fine:
+            fine_only.append(channel)
+        else:
+            coarse_only.append(channel)
+
+    needed = MIXED_STEP1_LANES - len(fine_only)
+    if not 0 <= needed <= len(either):
+        return None
+    fine_order = sorted(fine_only + either[:needed])
+    coarse_order = sorted(coarse_only + either[needed:])
+    payload = bytearray()
+    for offset in range(0, feature_end, width):
+        payload.extend(words[offset + i] & 255 for i in fine_order)
+        payload.extend((words[offset + i] // 3) & 255 for i in coarse_order)
+    order = fine_order + coarse_order
+    tail = bytearray()
+    for offset in range(feature_end, len(words) - 1, width):
+        for channel in order:
+            tail.extend(words[offset + channel].to_bytes(2, 'little', signed=True))
+    return bytes(payload + tail) + words[-1].to_bytes(2, 'little', signed=True)
 
 
 def prepare(data):
@@ -40,13 +76,38 @@ def prepare(data):
     raise ValueError(f'unsupported network layout ({len(data)} bytes)')
 
 
+def pack_quad_features(name, width, data):
+    """Return the feature mode (zero for words) and the exact embedded payload."""
+    if not name.startswith('Quad'):
+        return 0, data
+    words = memoryview(data).cast('h')
+    feature_end = 768 * width
+    features = words[:feature_end]
+    heads = words[feature_end + width:-1]
+    if any(not -128 <= x <= 127 for x in heads):
+        return 0, data
+    if all(-128 <= x <= 127 for x in features):
+        step = 1
+    elif all(-384 <= x <= 381 and x % 3 == 0 for x in features):
+        step = 3
+    else:
+        if width == 512:
+            packed = pack_mixed_quad512(words)
+            if packed is not None:
+                return 'mixed', packed
+        return 0, data
+    packed = bytes((x // step) & 255 for x in features)
+    return step, packed + data[2 * feature_end:]
+
+
 def main():
     path = Path(os.environ['EVALFILE'])
     if path.stat().st_size > CERES_BYTES + 48:
         raise ValueError('network is larger than supported Altair layouts')
     raw = path.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()[:8].upper()
-    name, width, payload = prepare(raw)
+    name, width, data = prepare(raw)
+    feature_step, payload = pack_quad_features(name, width, data)
     print(f'Embedding {name} {digest}', flush=True)
     folder = Path(sys.argv[1])
     if not re.fullmatch(r'build/[a-zA-Z0-9_.-]+', folder.as_posix()) or folder.name == '..':
@@ -59,6 +120,11 @@ def main():
     if width:
         kind = 'QUAD' if name.startswith('Quad') else 'DUAL'
         defines.append(f'#define ALTAIR_{kind}_WIDTH {width}')
+    if feature_step == 'mixed':
+        defines.append('#define ALTAIR_QUAD_BYTE_FEATURES 1')
+        defines.append(f'#define ALTAIR_QUAD_MIXED_FEATURES {MIXED_STEP1_LANES}')
+    elif feature_step:
+        defines.append(f'#define ALTAIR_QUAD_BYTE_FEATURES {feature_step}')
     (folder / 'network.h').write_text('\n'.join(defines) + '\n', encoding='ascii')
 
 

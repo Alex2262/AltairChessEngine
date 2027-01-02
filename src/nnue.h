@@ -63,8 +63,24 @@ inline constexpr int KING_BUCKET_MAP[64] = {
 #endif
 };
 
+#ifdef ALTAIR_QUAD_BYTE_FEATURES
+static_assert(FILE_VIEWS == 2 && FEATURE_WIDTH % 16 == 0);
+inline constexpr int FEATURE_STEP = ALTAIR_QUAD_BYTE_FEATURES;
+static_assert(FEATURE_STEP == 1 || FEATURE_STEP == 3);
+using FeatureWeight = int8_t;
+#else
+inline constexpr int FEATURE_STEP = 1;
+using FeatureWeight = int16_t;
+#endif
+
+#ifdef ALTAIR_QUAD_MIXED_FEATURES
+inline constexpr size_t STEP1_WIDTH = ALTAIR_QUAD_MIXED_FEATURES;
+static_assert(FEATURE_WIDTH == 512 && FILE_VIEWS == 2 && STEP1_WIDTH == 256);
+static_assert(FEATURE_STEP == 1 && sizeof(FeatureWeight) == 1);
+#endif
+
 struct alignas(64) NNUE_Params {
-    std::array<int16_t, KING_INPUT_BUCKETS * INPUT_SIZE * FEATURE_WIDTH> feature_weights;
+    std::array<FeatureWeight, KING_INPUT_BUCKETS * INPUT_SIZE * FEATURE_WIDTH> feature_weights;
     std::array<int16_t, FEATURE_WIDTH> feature_bias;
     std::array<int16_t, LAYER1_SIZE * 2 * MATERIAL_OUTPUT_BUCKETS> output_weights;
     std::array<int16_t, MATERIAL_OUTPUT_BUCKETS> output_bias;
@@ -74,7 +90,7 @@ extern const NNUE_Params nnue_parameters;
 
 // The low three bits of a row index encode the file. Reflect before
 // multiplying by the stride, including for widths that are not powers of two.
-inline const int16_t* feature_row(size_t index, size_t view) {
+inline const FeatureWeight* feature_row(size_t index, size_t view) {
     return nnue_parameters.feature_weights.data() + (index ^ (7 * view)) * FEATURE_WIDTH;
 }
 
@@ -82,6 +98,53 @@ inline void init_features(std::array<int16_t, LAYER1_SIZE>& dst) {
     for (size_t view = 0; view < FILE_VIEWS; ++view)
         std::copy_n(nnue_parameters.feature_bias.data(), FEATURE_WIDTH, dst.data() + view * FEATURE_WIDTH);
 }
+
+#ifdef __ARM_NEON
+struct FeatureBlock {
+    SIMD::int16x8_t low;
+    SIMD::int16x8_t high;
+};
+
+template <bool Capture, int Step = FEATURE_STEP>
+inline FeatureBlock update_feature_block(const int16_t* parent, const FeatureWeight* add,
+                                         const FeatureWeight* sub, const FeatureWeight* victim) {
+    using namespace SIMD;
+#ifdef ALTAIR_QUAD_BYTE_FEATURES
+    const auto gain = vld1q_s8(add);
+    const auto loss = vld1q_s8(sub);
+    if constexpr (Step == 3) {
+        // Widen the code delta before arithmetic. The parent already includes
+        // the word-sized bias and stays in the original weight units.
+        auto low = vsubl_s8(vget_low_s8(gain), vget_low_s8(loss));
+        auto high = vsubl_high_s8(gain, loss);
+        if constexpr (Capture) {
+            const auto captured = vld1q_s8(victim);
+            low = vsubw_s8(low, vget_low_s8(captured));
+            high = vsubw_high_s8(high, captured);
+        }
+        return {vmlaq_n_s16(vld1q_s16(parent), low, Step),
+                vmlaq_n_s16(vld1q_s16(parent + 8), high, Step)};
+    } else {
+        auto low = vsubw_s8(vaddw_s8(vld1q_s16(parent), vget_low_s8(gain)), vget_low_s8(loss));
+        auto high = vsubw_high_s8(vaddw_high_s8(vld1q_s16(parent + 8), gain), loss);
+        if constexpr (Capture) {
+            const auto captured = vld1q_s8(victim);
+            low = vsubw_s8(low, vget_low_s8(captured));
+            high = vsubw_high_s8(high, captured);
+        }
+        return {low, high};
+    }
+#else
+    auto low = vsubq_s16(vaddq_s16(vld1q_s16(parent), vld1q_s16(add)), vld1q_s16(sub));
+    auto high = vsubq_s16(vaddq_s16(vld1q_s16(parent + 8), vld1q_s16(add + 8)), vld1q_s16(sub + 8));
+    if constexpr (Capture) {
+        low = vsubq_s16(low, vld1q_s16(victim));
+        high = vsubq_s16(high, vld1q_s16(victim + 8));
+    }
+    return {low, high};
+#endif
+}
+#endif
 
 template <size_t hidden_size>
 struct alignas(64) Accumulator {
@@ -123,14 +186,37 @@ public:
 
     // Each lane is assigned exactly once. The narrowed result preserves
     // the low 16 bits of the original sequence of non-saturating updates.
+    template <bool Capture, int Step, size_t Begin, size_t End>
+    static inline void update_span(int16_t* __restrict dst, const int16_t* __restrict src,
+                                  const FeatureWeight* add, const FeatureWeight* sub,
+                                  const FeatureWeight* victim) {
+#if defined(__ARM_NEON) && defined(ALTAIR_QUAD_BYTE_FEATURES)
+        using namespace SIMD;
+        for (size_t i = Begin; i < End; i += 16) {
+            const auto [low, high] = update_feature_block<Capture, Step>(
+                src + i, add + i, sub + i, Capture ? victim + i : nullptr);
+            vst1q_s16(dst + i, low);
+            vst1q_s16(dst + i + 8, high);
+        }
+#else
+        for (size_t i = Begin; i < End; ++i) {
+            int delta = add[i] - sub[i];
+            if constexpr (Capture) delta -= victim[i];
+            dst[i] = static_cast<int16_t>(src[i] + Step * delta);
+        }
+#endif
+    }
+
     template <bool Capture>
     static inline void update_vec(int16_t* __restrict dst, const int16_t* __restrict src,
-                                  const int16_t* add, const int16_t* sub, const int16_t* victim) {
-        for (size_t i = 0; i < FEATURE_WIDTH; ++i) {
-            int v = src[i] + add[i] - sub[i];
-            if constexpr (Capture) v -= victim[i];
-            dst[i] = static_cast<int16_t>(v);
-        }
+                                  const FeatureWeight* add, const FeatureWeight* sub,
+                                  const FeatureWeight* victim) {
+#ifdef ALTAIR_QUAD_MIXED_FEATURES
+        update_span<Capture, 1, 0, STEP1_WIDTH>(dst, src, add, sub, victim);
+        update_span<Capture, 3, STEP1_WIDTH, FEATURE_WIDTH>(dst, src, add, sub, victim);
+#else
+        update_span<Capture, FEATURE_STEP, 0, FEATURE_WIDTH>(dst, src, add, sub, victim);
+#endif
     }
 
     template <bool Capture>
@@ -205,15 +291,46 @@ public:
         change_row<Activate>(accumulator, index);
     }
 
+    template <bool Activate, int Step, size_t Begin, size_t End>
+    static inline void change_span(int16_t* dst, const FeatureWeight* row) {
+        constexpr int step = Activate ? Step : -Step;
+#if defined(__ARM_NEON) && defined(ALTAIR_QUAD_BYTE_FEATURES)
+        using namespace SIMD;
+        for (size_t i = Begin; i < End; i += 16) {
+            const auto weight = vld1q_s8(row + i);
+            auto low = vld1q_s16(dst + i);
+            auto high = vld1q_s16(dst + i + 8);
+            if constexpr (Step == 3) {
+                low = vmlaq_n_s16(low, vmovl_s8(vget_low_s8(weight)), step);
+                high = vmlaq_n_s16(high, vmovl_high_s8(weight), step);
+            } else if constexpr (Activate) {
+                low = vaddw_s8(low, vget_low_s8(weight));
+                high = vaddw_high_s8(high, weight);
+            } else {
+                low = vsubw_s8(low, vget_low_s8(weight));
+                high = vsubw_high_s8(high, weight);
+            }
+            vst1q_s16(dst + i, low);
+            vst1q_s16(dst + i + 8, high);
+        }
+#else
+        for (size_t i = Begin; i < End; ++i) {
+            dst[i] += step * row[i];
+        }
+#endif
+    }
+
     template <bool Activate>
     static inline void change_row(std::array<int16_t, LAYER1_SIZE>& input, size_t index) {
         for (size_t view = 0; view < FILE_VIEWS; ++view) {
             auto* dst = input.data() + view * FEATURE_WIDTH;
             const auto* row = feature_row(index, view);
-            for (size_t i = 0; i < FEATURE_WIDTH; ++i) {
-                if constexpr (Activate) dst[i] += row[i];
-                else dst[i] -= row[i];
-            }
+#ifdef ALTAIR_QUAD_MIXED_FEATURES
+            change_span<Activate, 1, 0, STEP1_WIDTH>(dst, row);
+            change_span<Activate, 3, STEP1_WIDTH, FEATURE_WIDTH>(dst, row);
+#else
+            change_span<Activate, FEATURE_STEP, 0, FEATURE_WIDTH>(dst, row);
+#endif
         }
     }
 };

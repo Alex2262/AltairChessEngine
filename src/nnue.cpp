@@ -29,6 +29,11 @@ INCBIN(nnue, ALTAIR_EVALFILE);
 // Raw files can omit the trailing alignment padding. Read only the payload.
 const NNUE_Params nnue_parameters = [] {
     NNUE_Params p;
+#ifdef ALTAIR_QUAD_BYTE_FEATURES
+    // The generated payload packs only the rows. No padding precedes the
+    // word-sized bias and head arrays.
+    static_assert(offsetof(NNUE_Params, feature_bias) == sizeof(p.feature_weights));
+#endif
     constexpr size_t bytes = offsetof(NNUE_Params, output_bias) + sizeof(p.output_bias);
     if (gnnueSize != bytes && gnnueSize != sizeof(p)) std::abort();
     std::memcpy(&p, gnnueData, bytes);
@@ -122,53 +127,47 @@ void NNUE_State::reset_side(const Position& position, Color color) {
 
 #ifdef __ARM_NEON
 namespace {
-template <bool Capture>
-inline auto coupled_side(int16_t* __restrict dst, const int16_t* parent,
-                             const int16_t* add, const int16_t* sub, const int16_t* victim,
-                             const int16_t* weight) {
-
 #ifdef __ARM_FEATURE_MATMUL_INT8
-    if (compact.valid) {
-        using namespace SIMD;
-        const auto* w=compact.data.data() + (weight-nnue_parameters.output_weights.data());
-        int32x4_t lo = vdupq_n_s32(0), hi = lo;
-#if defined(__clang__) && defined(ALTAIR_QUAD_WIDTH) && ALTAIR_QUAD_WIDTH == 64
-        #pragma clang loop unroll(full)
-#else
-        #pragma clang loop unroll_count(2)
-#endif
-        for(size_t i=0;i<FEATURE_WIDTH;i+=16) {
-            auto x = vsubq_s16(vaddq_s16(vld1q_s16(parent+i), vld1q_s16(add+i)), vld1q_s16(sub+i));
-            auto y = vsubq_s16(vaddq_s16(vld1q_s16(parent+i+8), vld1q_s16(add+i+8)), vld1q_s16(sub+i+8));
-            if constexpr (Capture) {
-                x = vsubq_s16(x, vld1q_s16(victim+i));
-                y = vsubq_s16(y, vld1q_s16(victim+i+8));
-            }
-            vst1q_s16(dst+i,x);
-            vst1q_s16(dst+i+8,y);
-            auto u = vqmovun_high_s16(vqmovun_s16(x), y);
-            auto p = vreinterpretq_u8_u16(vmull_u8(vget_low_u8(u), vget_low_u8(u)));
-            auto q = vreinterpretq_u8_u16(vmull_high_u8(u,u));
-            const auto weight8 = vld1q_s8(w+i);
-            lo = vusdotq_s32(lo, vuzp1q_u8(p,q), weight8);
-            hi = vusdotq_s32(hi, vuzp2q_u8(p,q), weight8);
-        }
-        return vaddq_s32(lo,vshlq_n_s32(hi,8));
-    }
-#endif
+template <bool Capture, int Step, size_t Begin, size_t End>
+inline void coupled_byte_span(int16_t* __restrict dst, const int16_t* parent,
+                              const FeatureWeight* add, const FeatureWeight* sub,
+                              const FeatureWeight* victim, const int8_t* w,
+                              SIMD::int32x4_t& lo, SIMD::int32x4_t& hi) {
     using namespace SIMD;
-    int32x4_t a = vdupq_n_s32(0), b = a, c = a, d = a;
+#if defined(__clang__) && defined(ALTAIR_QUAD_WIDTH) && ALTAIR_QUAD_WIDTH == 64
+    #pragma clang loop unroll(full)
+#else
+    #pragma clang loop unroll_count(2)
+#endif
+    for(size_t i=Begin;i<End;i+=16) {
+        const auto [x, y] = update_feature_block<Capture, Step>(
+            parent + i, add + i, sub + i, Capture ? victim + i : nullptr);
+        vst1q_s16(dst+i,x);
+        vst1q_s16(dst+i+8,y);
+        auto u = vqmovun_high_s16(vqmovun_s16(x), y);
+        auto p = vreinterpretq_u8_u16(vmull_u8(vget_low_u8(u), vget_low_u8(u)));
+        auto q = vreinterpretq_u8_u16(vmull_high_u8(u,u));
+        const auto weight8 = vld1q_s8(w+i);
+        lo = vusdotq_s32(lo, vuzp1q_u8(p,q), weight8);
+        hi = vusdotq_s32(hi, vuzp2q_u8(p,q), weight8);
+    }
+}
+#endif
+
+template <bool Capture, int Step, size_t Begin, size_t End>
+inline void coupled_word_span(int16_t* __restrict dst, const int16_t* parent,
+                              const FeatureWeight* add, const FeatureWeight* sub,
+                              const FeatureWeight* victim, const int16_t* weight,
+                              SIMD::int32x4_t& a, SIMD::int32x4_t& b,
+                              SIMD::int32x4_t& c, SIMD::int32x4_t& d) {
+    using namespace SIMD;
     const auto zero = vdupq_n_s16(0);
     const auto cap = vdupq_n_s16(QA);
-    static_assert(FEATURE_WIDTH % 16 == 0);
+    static_assert(Begin % 16 == 0 && End % 16 == 0);
     #pragma clang loop unroll_count(2)
-    for (size_t i=0; i<FEATURE_WIDTH; i+=16) {
-        auto x = vsubq_s16(vaddq_s16(vld1q_s16(parent+i), vld1q_s16(add+i)), vld1q_s16(sub+i));
-        auto y = vsubq_s16(vaddq_s16(vld1q_s16(parent+i+8), vld1q_s16(add+i+8)), vld1q_s16(sub+i+8));
-        if constexpr (Capture) {
-            x = vsubq_s16(x, vld1q_s16(victim+i));
-            y = vsubq_s16(y, vld1q_s16(victim+i+8));
-        }
+    for (size_t i=Begin; i<End; i+=16) {
+        auto [x, y] = update_feature_block<Capture, Step>(
+            parent + i, add + i, sub + i, Capture ? victim + i : nullptr);
         vst1q_s16(dst+i,x);
         vst1q_s16(dst+i+8,y);
         x = vminq_s16(vmaxq_s16(x,zero),cap);
@@ -180,6 +179,33 @@ inline auto coupled_side(int16_t* __restrict dst, const int16_t* parent,
         c = vmlal_s16(c,vget_low_s16(y),vget_low_s16(yw));
         d = vmlal_high_s16(d,y,yw);
     }
+}
+
+template <bool Capture>
+inline auto coupled_side(int16_t* __restrict dst, const int16_t* parent,
+                         const FeatureWeight* add, const FeatureWeight* sub,
+                         const FeatureWeight* victim, const int16_t* weight) {
+    using namespace SIMD;
+#ifdef __ARM_FEATURE_MATMUL_INT8
+    if (compact.valid) {
+        const auto* w = compact.data.data() + (weight - nnue_parameters.output_weights.data());
+        int32x4_t lo = vdupq_n_s32(0), hi = lo;
+#ifdef ALTAIR_QUAD_MIXED_FEATURES
+        coupled_byte_span<Capture, 1, 0, STEP1_WIDTH>(dst, parent, add, sub, victim, w, lo, hi);
+        coupled_byte_span<Capture, 3, STEP1_WIDTH, FEATURE_WIDTH>(dst, parent, add, sub, victim, w, lo, hi);
+#else
+        coupled_byte_span<Capture, FEATURE_STEP, 0, FEATURE_WIDTH>(dst, parent, add, sub, victim, w, lo, hi);
+#endif
+        return vaddq_s32(lo,vshlq_n_s32(hi,8));
+    }
+#endif
+    int32x4_t a = vdupq_n_s32(0), b = a, c = a, d = a;
+#ifdef ALTAIR_QUAD_MIXED_FEATURES
+    coupled_word_span<Capture, 1, 0, STEP1_WIDTH>(dst, parent, add, sub, victim, weight, a, b, c, d);
+    coupled_word_span<Capture, 3, STEP1_WIDTH, FEATURE_WIDTH>(dst, parent, add, sub, victim, weight, a, b, c, d);
+#else
+    coupled_word_span<Capture, FEATURE_STEP, 0, FEATURE_WIDTH>(dst, parent, add, sub, victim, weight, a, b, c, d);
+#endif
     return vaddq_s32(vaddq_s32(a,b),vaddq_s32(c,d));
 }
 
