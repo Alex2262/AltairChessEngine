@@ -10,16 +10,35 @@ import sys
 from tempfile import TemporaryDirectory
 
 
-def compact(width):
+def compact(width, signed_groups=False):
     rng = random.Random(width)
     rows = array('h', (rng.randint(-80, 80) for _ in range(769 * width)))
     head = array('h', (rng.randint(-10, 10) for _ in range(4 * width)))
-    # Guarantee a clipped lane with a signed byte boundary. +128 also forces
-    # the 16-bit path on ARM machines that can normally use a byte readout.
+    # Guarantee a clipped lane with a signed byte boundary. Quad48 +128
+    # forces the 16-bit path on ARM machines that can use a byte readout.
     for i in range(768):
         rows[i * width] = 0
     rows[768 * width] = 300
     head[0] = 128 if width == 48 else -128
+    if signed_groups:
+        assert width == 512
+        # Keep channel 0 eligible for padding. In canonical file order, 35
+        # and 91 require the exceptional group and 127 requires the common
+        # group. Their fixed, distinct activations give both groups nonzero
+        # terms at the exact byte boundary in the engine parity runs.
+        head[0] = -7
+        for channel, activation in ((35, 193), (91, 241), (127, 300)):
+            for i in range(768):
+                rows[i * width + channel] = 0
+            rows[768 * width + channel] = activation
+        head[35] = -128
+        head[2 * width + 35] = -128
+        head[width + 91] = 128
+        head[3 * width + 91] = 128
+        head[127] = 128
+        head[width + 127] = -128
+        head[2 * width + 127] = 128
+        head[3 * width + 127] = -128
     return (rows + head + array('h', [-77])).tobytes()
 
 
@@ -74,8 +93,8 @@ def check_loader():
     print('Layout and integer bound checks passed.', flush=True)
 
 
-def exercise(width, use_expansion, wide_weight=0):
-    raw = compact_wide(wide_weight) if wide_weight else compact(width)
+def exercise(width, use_expansion, wide_weight=0, signed_groups=False):
+    raw = compact_wide(wide_weight) if wide_weight else compact(width, signed_groups)
     data = expanded(raw, width) if use_expansion else raw
     with TemporaryDirectory(dir='build', prefix='quad-test-') as tmp:
         folder = Path(tmp).resolve().relative_to(Path.cwd().resolve())
@@ -94,7 +113,8 @@ def exercise(width, use_expansion, wide_weight=0):
                         'src/position.cpp', 'src/move.cpp', 'src/bitboard.cpp', 'src/useful.cpp',
                         'src/nnue.cpp', '-o', str(program)], check=True)
         wide_sign = int(wide_weight > 0) - int(wide_weight < 0)
-        subprocess.run([str(program), str(oracle), str(wide_sign)], check=True)
+        layout = 'signed' if signed_groups else 'original'
+        subprocess.run([str(program), str(oracle), str(wide_sign), layout], check=True)
 
 
 if __name__ == '__main__':
@@ -103,6 +123,7 @@ if __name__ == '__main__':
     exercise(64, False)
     exercise(64, True)
     exercise(48, False)
-    # The ARM byte path accepts +127 and -128. +128 selects the int16 path.
+    # The ARM byte path accepts +127 and -128. An all-+128 head selects int16.
     for weight in (127, -128, 128):
         exercise(512, False, weight)
+    exercise(512, False, signed_groups=True)

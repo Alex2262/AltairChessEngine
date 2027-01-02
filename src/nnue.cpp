@@ -26,6 +26,98 @@ static_assert(FILE_VIEWS != 2 || (FEATURE_WIDTH <= 512 && QA == 255));
 #endif
 INCBIN(nnue, ALTAIR_EVALFILE);
 
+#ifdef __ARM_FEATURE_MATMUL_INT8
+namespace {
+
+#if defined(ALTAIR_QUAD_WIDTH) && ALTAIR_QUAD_WIDTH == 512
+inline constexpr size_t signed_group = 16;
+
+bool signed_channel_order(const NNUE_Params& params, std::array<size_t, FEATURE_WIDTH>& order) {
+    // Runtime head order is [us, mirrored us, them, mirrored them].
+    // In the common group the mover heads are stored negated.
+    std::array<bool, FEATURE_WIDTH> selected{}, extreme{};
+    size_t count = 0;
+    for (size_t channel = 0; channel < FEATURE_WIDTH; ++channel) {
+        bool need_exception = false;
+        bool need_common = false;
+        for (size_t head = 0; head < 4; ++head) {
+            const int value = params.output_weights[head * FEATURE_WIDTH + channel];
+            if (value < -128 || value > 128) return false;
+            const int common_code = head < 2 ? -value : value;
+            need_exception |= common_code == 128;
+            need_common |= common_code == -128;
+        }
+        if (need_exception) {
+            if (need_common || count == signed_group) return false;
+            order[count++] = channel;
+            selected[channel] = true;
+        }
+        extreme[channel] = need_exception || need_common;
+    }
+
+    for (size_t channel = 0; channel < FEATURE_WIDTH && count < signed_group; ++channel) {
+        if (!extreme[channel]) {
+            order[count++] = channel;
+            selected[channel] = true;
+        }
+    }
+    if (count != signed_group) return false;
+    for (size_t channel = 0; channel < FEATURE_WIDTH; ++channel)
+        if (!selected[channel]) order[count++] = channel;
+    return true;
+}
+
+void permute_channels(NNUE_Params& params, const std::array<size_t, FEATURE_WIDTH>& order) {
+    const auto permute_row = [&](int16_t* row) {
+        std::array<int16_t, FEATURE_WIDTH> reordered;
+        for (size_t i = 0; i < FEATURE_WIDTH; ++i) reordered[i] = row[order[i]];
+        std::copy(reordered.begin(), reordered.end(), row);
+    };
+    for (size_t offset = 0; offset < params.feature_weights.size(); offset += FEATURE_WIDTH)
+        permute_row(params.feature_weights.data() + offset);
+    permute_row(params.feature_bias.data());
+    for (size_t offset = 0; offset < params.output_weights.size(); offset += FEATURE_WIDTH)
+        permute_row(params.output_weights.data() + offset);
+}
+#endif
+
+struct alignas(64) Head8 {
+    bool valid = false;
+#if defined(ALTAIR_QUAD_WIDTH) && ALTAIR_QUAD_WIDTH == 512
+    bool signed_groups = false;
+#endif
+    alignas(64) std::array<int8_t, LAYER1_SIZE * 2 * MATERIAL_OUTPUT_BUCKETS> data{};
+
+    void load(NNUE_Params& params) {
+        if constexpr (QA != 255 || CRELU_MIN != 0 || LAYER1_SIZE % 16 != 0) return;
+        const auto& weights = params.output_weights;
+        const auto byte_fits = [](int value) { return -128 <= value && value <= 127; };
+        if (std::all_of(weights.begin(), weights.end(), byte_fits)) {
+            std::copy(weights.begin(), weights.end(), data.begin());
+            valid = true;
+            return;
+        }
+#if defined(ALTAIR_QUAD_WIDTH) && ALTAIR_QUAD_WIDTH == 512
+        std::array<size_t, FEATURE_WIDTH> order;
+        if (!signed_channel_order(params, order)) return;
+        permute_channels(params, order);
+        for (size_t i = 0; i < data.size(); ++i) {
+            const bool mover = i < LAYER1_SIZE;
+            const bool exceptional = i % FEATURE_WIDTH < signed_group;
+            const int value = weights[i];
+            data[i] = static_cast<int8_t>(mover == exceptional ? value : -value);
+        }
+        signed_groups = valid = true;
+#endif
+    }
+};
+
+// The parameter initializer fills this table before any evaluation. Constant
+// initialization also makes it safe when word-parameter loading is dynamic.
+constinit Head8 compact{};
+} // namespace
+#endif
+
 // Raw files can omit the trailing alignment padding. Read only the payload.
 const NNUE_Params nnue_parameters = [] {
     NNUE_Params p;
@@ -44,23 +136,80 @@ const NNUE_Params nnue_parameters = [] {
             for (size_t j = 0; j < MATERIAL_OUTPUT_BUCKETS; ++j)
                 p.output_weights[j * 2 * LAYER1_SIZE + i] = heads[i * MATERIAL_OUTPUT_BUCKETS + j];
     }
+#ifdef __ARM_FEATURE_MATMUL_INT8
+    compact.load(p);
+#endif
     return p;
 }();
 
 #ifdef __ARM_FEATURE_MATMUL_INT8
 namespace {
-struct alignas(64) Head8 {
-    bool valid = QA == 255 && CRELU_MIN == 0 && LAYER1_SIZE % 16 == 0;
-    alignas(64) std::array<int8_t, LAYER1_SIZE*2*MATERIAL_OUTPUT_BUCKETS> data;
-    Head8() {
-        for (size_t i=0; i<data.size(); ++i) {
-            auto x = nnue_parameters.output_weights[i];
-            if (x < -128 || x > 127) valid = false;
-            data[i] = static_cast<int8_t>(x);
-        }
+#if defined(ALTAIR_QUAD_WIDTH) && ALTAIR_QUAD_WIDTH == 512
+using namespace SIMD;
+
+struct Dot {
+    int32x4_t lo = vdupq_n_s32(0);
+    int32x4_t hi = vdupq_n_s32(0);
+
+    void add(int16x8_t x, int16x8_t y, const int8_t* weights) {
+        const auto u = vqmovun_high_s16(vqmovun_s16(x), y);
+        const auto p = vreinterpretq_u8_u16(vmull_u8(vget_low_u8(u), vget_low_u8(u)));
+        const auto q = vreinterpretq_u8_u16(vmull_high_u8(u, u));
+        const auto w = vld1q_s8(weights);
+        lo = vusdotq_s32(lo, vuzp1q_u8(p, q), w);
+        hi = vusdotq_s32(hi, vuzp2q_u8(p, q), w);
+    }
+
+    int32x4_t lanes() const {
+        return vaddq_s32(lo, vshlq_n_s32(hi, 8));
     }
 };
-const Head8 compact;
+
+template <class Load>
+inline int32x4_t signed_dot(const int8_t* weights, bool mover, Load load) {
+    Dot exception;
+    const auto [x, y] = load(0);
+    exception.add(x, y, weights);
+
+    Dot common;
+    #pragma clang loop unroll_count(2)
+    for (size_t i = signed_group; i < FEATURE_WIDTH; i += 16) {
+        const auto [low, high] = load(i);
+        common.add(low, high, weights + i);
+    }
+
+    // Mover heads store the common block negated. Opponent heads store
+    // the exceptional block negated. Individual weights can have either sign.
+    // A lane covers at most 128 terms, so subtraction fits signed int32.
+    return mover ? vsubq_s32(exception.lanes(), common.lanes())
+                 : vsubq_s32(common.lanes(), exception.lanes());
+}
+
+template <bool Mover>
+inline int64_t flatten_signed(const int16_t* features, const int8_t* weights) {
+    return vaddlvq_s32(signed_dot(weights, Mover, [&](size_t i) {
+        return std::pair{vld1q_s16(features + i), vld1q_s16(features + i + 8)};
+    }));
+}
+
+template <bool Capture>
+inline int32x4_t update_signed(int16_t* __restrict dst, const int16_t* parent,
+                        const int16_t* add, const int16_t* sub, const int16_t* victim,
+                        const int8_t* weights, bool mover) {
+    return signed_dot(weights, mover, [&](size_t i) {
+        auto x = vsubq_s16(vaddq_s16(vld1q_s16(parent+i), vld1q_s16(add+i)), vld1q_s16(sub+i));
+        auto y = vsubq_s16(vaddq_s16(vld1q_s16(parent+i+8), vld1q_s16(add+i+8)), vld1q_s16(sub+i+8));
+        if constexpr (Capture) {
+            x = vsubq_s16(x, vld1q_s16(victim+i));
+            y = vsubq_s16(y, vld1q_s16(victim+i+8));
+        }
+        vst1q_s16(dst+i, x);
+        vst1q_s16(dst+i+8, y);
+        return std::pair{x, y};
+    });
+}
+
+#endif
 
 inline HeadSum flatten8(const int16_t* features, const int8_t* w) {
     using namespace SIMD;
@@ -130,7 +279,12 @@ inline auto coupled_side(int16_t* __restrict dst, const int16_t* parent,
 #ifdef __ARM_FEATURE_MATMUL_INT8
     if (compact.valid) {
         using namespace SIMD;
-        const auto* w=compact.data.data() + (weight-nnue_parameters.output_weights.data());
+        const size_t offset = weight - nnue_parameters.output_weights.data();
+        const auto* w = compact.data.data() + offset;
+#if defined(ALTAIR_QUAD_WIDTH) && ALTAIR_QUAD_WIDTH == 512
+        if (compact.signed_groups)
+            return update_signed<Capture>(dst, parent, add, sub, victim, w, offset < LAYER1_SIZE);
+#endif
         int32x4_t lo = vdupq_n_s32(0), hi = lo;
 #if defined(__clang__) && defined(ALTAIR_QUAD_WIDTH) && ALTAIR_QUAD_WIDTH == 64
         #pragma clang loop unroll(full)
@@ -295,6 +449,16 @@ int32_t NNUE_State::screlu_flatten_simd(const std::array<int16_t, LAYER1_SIZE> &
 #ifdef __ARM_FEATURE_MATMUL_INT8
     if (&weights==&nnue_parameters.output_weights && compact.valid) {
         const auto* w = compact.data.data() + output_bucket * 2 * LAYER1_SIZE;
+#if defined(ALTAIR_QUAD_WIDTH) && ALTAIR_QUAD_WIDTH == 512
+        if (compact.signed_groups) {
+            HeadSum sum = 0;
+            for (size_t i = 0; i < LAYER1_SIZE; i += FEATURE_WIDTH) {
+                sum += flatten_signed<true>(our.data() + i, w + i);
+                sum += flatten_signed<false>(opp.data() + i, w + LAYER1_SIZE + i);
+            }
+            return sum / QA;
+        }
+#endif
         const auto x = flatten8(our.data(), w);
         const auto y = flatten8(opp.data(), w+LAYER1_SIZE);
         if constexpr (FILE_VIEWS == 2) return (x+y)/QA;

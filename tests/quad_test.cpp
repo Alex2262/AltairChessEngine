@@ -7,6 +7,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -31,14 +32,30 @@ void check(bool ok, const std::string& message) {
 class Reference {
     std::vector<int16_t> raw;
     int wide_sign;
+    std::array<size_t, width> original_channel;
 
 public:
     int positions = 0;
 
-    Reference(const char* path, int wide_sign) : raw(773 * width + 1), wide_sign(wide_sign) {
+    Reference(const char* path, int wide_sign, bool signed_fixture)
+        : raw(773 * width + 1), wide_sign(wide_sign) {
         std::ifstream file(path, std::ios::binary);
         file.read(reinterpret_cast<char*>(raw.data()), raw.size() * sizeof(int16_t));
         check(file && file.peek() == EOF, "incorrect compact weight file");
+        std::iota(original_channel.begin(), original_channel.end(), size_t{0});
+#if defined(__ARM_FEATURE_MATMUL_INT8) && defined(ALTAIR_QUAD_WIDTH) && ALTAIR_QUAD_WIDTH == 512
+        if (signed_fixture) {
+            // Known fixture permutation. Keep the oracle's features and
+            // head coefficients in original order for score comparison.
+            original_channel[0] = 35;
+            original_channel[1] = 91;
+            size_t next = 2;
+            for (size_t i = 0; i < width; ++i)
+                if (i != 35 && i != 91) original_channel[next++] = i;
+        }
+#else
+        (void) signed_fixture;
+#endif
     }
 
     void verify(Position& p) {
@@ -62,7 +79,7 @@ public:
                 }
                 const auto& lanes = color ? acc.black : acc.white;
                 for (size_t i = 0; i < width; ++i) {
-                    if (lanes[mirror * width + i] != sums[i])
+                    if (lanes[mirror * width + i] != sums[original_channel[i]])
                         throw std::runtime_error("incorrect accumulator at visit " + std::to_string(positions));
                     const int64_t x = std::clamp(sums[i], 0, 255);
                     for (int turn = 0; turn < 2; ++turn) {
@@ -158,8 +175,10 @@ void exercise(Reference& ref) {
 } // namespace
 
 int main(int argc, char** argv) try {
-    check(argc == 3, "expected compact weight path and overflow sign");
-    Reference ref(argv[1], std::stoi(argv[2]));
+    check(argc == 4, "expected compact weight path, overflow sign and fixture layout");
+    const std::string layout = argv[3];
+    check(layout == "original" || layout == "signed", "invalid fixture layout");
+    Reference ref(argv[1], std::stoi(argv[2]), layout == "signed");
     exercise(ref);
     check(ref.positions == 336, "missing checks");
     std::cout << ref.positions << " positions passed, both movers and all " << 4 * width << " lanes.\n";
